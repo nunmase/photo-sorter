@@ -22,6 +22,18 @@ pub fn clean_path_string(path: &Path) -> String {
     raw.into_owned()
 }
 
+pub fn absolute_lexical_path(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let abs = std::path::absolute(&joined).unwrap_or(joined);
+    PathBuf::from(clean_path_string(&abs))
+}
+
 pub fn absolute_clean_path(path: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -60,7 +72,7 @@ pub fn normalize_cli_path(raw: &str) -> Option<String> {
         }
     }
 
-    let candidate = absolute_clean_path(Path::new(&adjusted));
+    let candidate = absolute_lexical_path(Path::new(&adjusted));
     Some(clean_path_string(&candidate))
 }
 
@@ -74,7 +86,26 @@ pub fn resolve_startup_source(args: &[String]) -> StartupSource {
     };
 
     let norm_path = Path::new(&norm_str);
-    if norm_path.is_dir() {
+    let sym_meta = match std::fs::symlink_metadata(norm_path) {
+        Ok(meta) => meta,
+        Err(_) => {
+            return StartupSource {
+                folder: None,
+                initial_filename: None,
+                error: Some(format!("실행 인자 경로를 찾을 수 없습니다: {}", norm_str)),
+            };
+        }
+    };
+
+    if sym_meta.file_type().is_symlink() {
+        return StartupSource {
+            folder: None,
+            initial_filename: None,
+            error: Some(format!("심볼릭 링크는 직접 열 수 없습니다: {}", norm_str)),
+        };
+    }
+
+    if sym_meta.is_dir() {
         return StartupSource {
             folder: Some(norm_str),
             initial_filename: None,
@@ -82,7 +113,14 @@ pub fn resolve_startup_source(args: &[String]) -> StartupSource {
         };
     }
 
-    if norm_path.is_file() {
+    if sym_meta.is_file() {
+        if let Err(err) = crate::fs_ops::file_identity_from_path_no_follow(norm_path) {
+            return StartupSource {
+                folder: None,
+                initial_filename: None,
+                error: Some(err),
+            };
+        }
         let folder = norm_path.parent().map(clean_path_string);
         let filename = norm_path.file_name().map(|n| n.to_string_lossy().into_owned());
         return StartupSource {
@@ -137,9 +175,21 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn handles_windows_drive_edge_cases() {
+    fn handles_windows_drive_edge_cases_and_rejects_symlink_targets() {
         assert_eq!(normalize_cli_path("  \"D:\\\"  ").as_deref(), Some("D:\\"));
         assert_eq!(normalize_cli_path("D:\"").as_deref(), Some("D:\\"));
         assert_eq!(normalize_cli_path("D:").as_deref(), Some("D:\\"));
+
+        let tmp = tempdir().unwrap();
+        let target = tmp.path().join("real.jpg");
+        std::fs::write(&target, b"real").unwrap();
+        let link = tmp.path().join("link.jpg");
+        if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+            let lex = absolute_lexical_path(&link);
+            assert_eq!(lex.file_name().and_then(|n| n.to_str()), Some("link.jpg"));
+            let res = resolve_startup_source(&[link.to_string_lossy().into_owned()]);
+            assert!(res.folder.is_none());
+            assert!(res.error.is_some());
+        }
     }
 }

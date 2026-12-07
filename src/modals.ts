@@ -9,7 +9,81 @@ import {
   SHORTCUT_DEFINITIONS,
 } from './shortcuts';
 import type { AppStateMachine } from './state';
-import type { FolderPreset, ModalKind, ShortcutAction } from './types';
+import type { FolderPreset, ModalKind, PresetMutation, PresetSaveResult, ShortcutAction } from './types';
+
+export type { PresetMutation, PresetSaveResult };
+
+export type ApplyPresetMutationResult =
+  | { ok: true; presets: FolderPreset[] }
+  | { ok: false; reason: 'duplicate_name' | 'limit_reached'; message: string };
+
+export function applyPresetMutation(
+  presets: FolderPreset[],
+  mutation: PresetMutation,
+): ApplyPresetMutationResult {
+  const next = presets.map((p) => ({ name: p.name, folders: [...p.folders] }));
+  if (mutation.kind === 'delete') {
+    const idx =
+      mutation.index >= 0 &&
+      mutation.index < next.length &&
+      next[mutation.index].name === mutation.name
+        ? mutation.index
+        : next.findIndex((p) => p.name === mutation.name);
+    return {
+      ok: true,
+      presets: idx >= 0 ? next.filter((_, i) => i !== idx) : next,
+    };
+  }
+  const cloned: FolderPreset = {
+    name: mutation.preset.name.trim(),
+    folders: [...mutation.preset.folders],
+  };
+  const normNew = cloned.name.toLowerCase();
+  if (mutation.kind === 'update') {
+    const idx =
+      mutation.index >= 0 &&
+      mutation.index < next.length &&
+      next[mutation.index].name === mutation.previousName
+        ? mutation.index
+        : next.findIndex((p) => p.name === mutation.previousName);
+    if (next.some((p, i) => i !== idx && p.name.trim().toLowerCase() === normNew)) {
+      return {
+        ok: false,
+        reason: 'duplicate_name',
+        message: `'${cloned.name}' 이름의 프리셋이 이미 존재합니다.`,
+      };
+    }
+    if (idx >= 0) {
+      next[idx] = cloned;
+      return { ok: true, presets: next.slice(0, 9) };
+    }
+    if (next.length >= 9) {
+      return {
+        ok: false,
+        reason: 'limit_reached',
+        message: '프리셋은 최대 9개까지 등록할 수 있습니다.',
+      };
+    }
+    next.push(cloned);
+    return { ok: true, presets: next };
+  }
+  if (next.some((p) => p.name.trim().toLowerCase() === normNew)) {
+    return {
+      ok: false,
+      reason: 'duplicate_name',
+      message: `'${cloned.name}' 이름의 프리셋이 이미 존재합니다.`,
+    };
+  }
+  if (next.length >= 9) {
+    return {
+      ok: false,
+      reason: 'limit_reached',
+      message: '프리셋은 최대 9개까지 등록할 수 있습니다.',
+    };
+  }
+  next.push(cloned);
+  return { ok: true, presets: next };
+}
 
 export interface ModalContext {
   modalRoot: HTMLElement;
@@ -19,11 +93,12 @@ export interface ModalContext {
   getFolderPresets: () => FolderPreset[];
   getShortcuts: () => Record<ShortcutAction, string | null>;
   hasPreviousWorkspace: () => boolean;
+  onBeforeOpenModal?: () => void;
   onAssignDestSlot: (slot: number, folder: string) => Promise<void>;
   onClearDestSlot: (slot: number) => Promise<void>;
   onClearAllDestSlots: () => Promise<void>;
   onBatchAssignDestSlots: (slots: Record<string, string>) => Promise<void>;
-  onSavePresets: (presets: FolderPreset[]) => Promise<void>;
+  onSavePresets: (mutation: PresetMutation) => Promise<PresetSaveResult>;
   onApplyPresetToCurrent: (preset: FolderPreset) => Promise<void>;
   onAssignShortcut: (action: ShortcutAction, code: string | null) => Promise<void>;
   onPerformResort: (targetFolder: string, mode: 'keep' | 'reset_preset' | 'reset_settings') => Promise<void>;
@@ -33,6 +108,8 @@ export interface ModalContext {
 
 interface ModalFrame {
   kind: ModalKind;
+  card: HTMLElement;
+  restoreFocus: HTMLElement | null;
   onEscape: () => void;
   onKeyDown?: (e: KeyboardEvent) => boolean;
 }
@@ -47,6 +124,10 @@ export class ModalController {
 
   isOpen(): boolean {
     return this.frames.length > 0;
+  }
+
+  getFrameKinds(): ModalKind[] {
+    return this.frames.map((f) => f.kind);
   }
 
   handleKeyDown(e: KeyboardEvent): boolean {
@@ -72,9 +153,16 @@ export class ModalController {
     onEscape: () => void,
     onKeyDown?: (e: KeyboardEvent) => boolean,
   ): void {
+    this.ctx.onBeforeOpenModal?.();
+    const prevTop = this.frames[this.frames.length - 1];
+    if (prevTop && prevTop.kind !== kind) {
+      const active = document.activeElement;
+      prevTop.restoreFocus =
+        active instanceof HTMLElement && prevTop.card.contains(active) ? active : null;
+    }
     this.ctx.stateMachine.pushModal(kind);
     this.frames = this.frames.filter((f) => f.kind !== kind);
-    this.frames.push({ kind, onEscape, onKeyDown });
+    this.frames.push({ kind, card, restoreFocus: null, onEscape, onKeyDown });
     this.ctx.modalRoot.innerHTML = '';
     this.ctx.modalRoot.appendChild(card);
     this.ctx.modalRoot.classList.remove('hidden');
@@ -93,7 +181,13 @@ export class ModalController {
     }
     if (rerender) {
       rerender();
+      return;
     }
+    const parent = this.frames[this.frames.length - 1];
+    this.ctx.modalRoot.innerHTML = '';
+    this.ctx.modalRoot.appendChild(parent.card);
+    this.ctx.modalRoot.classList.remove('hidden');
+    parent.restoreFocus?.focus();
   }
 
   closeAll(): void {
@@ -161,12 +255,63 @@ export class ModalController {
 
     this.renderFrame('warning_confirm', card, cancel, (e) => {
       if (e.code === 'Enter' || e.code === 'NumpadEnter') {
-        void confirm();
-        return true;
+        if (document.activeElement === okBtn) {
+          void confirm();
+          return true;
+        }
+        if (document.activeElement === cancelBtn) {
+          cancel();
+          return true;
+        }
+        return !(document.activeElement instanceof HTMLButtonElement);
       }
       return false;
     });
     cancelBtn.focus();
+  }
+
+  openWarningConfirmAsync(
+    title: string,
+    message: string,
+    confirmText: string,
+  ): Promise<boolean> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const settle = (accepted: boolean) => {
+        if (settled) return;
+        settled = true;
+        this.closeCurrent();
+        resolve(accepted);
+      };
+
+      const card = buildCard(title, '', true);
+      const body = card.querySelector('.modal-body')!;
+      const p = document.createElement('p');
+      p.className = 'confirm-msg';
+      p.textContent = message;
+      body.appendChild(p);
+
+      const cancelBtn = makeBtn('취소 (Esc)', 'btn-secondary', () => settle(false));
+      const okBtn = makeBtn(confirmText, 'btn-danger', () => settle(true));
+      const right = card.querySelector('.modal-footer-right')!;
+      right.append(cancelBtn, okBtn);
+
+      this.renderFrame('warning_confirm', card, () => settle(false), (e) => {
+        if (e.code === 'Enter' || e.code === 'NumpadEnter') {
+          if (document.activeElement === okBtn) {
+            settle(true);
+            return true;
+          }
+          if (document.activeElement === cancelBtn) {
+            settle(false);
+            return true;
+          }
+          return !(document.activeElement instanceof HTMLButtonElement);
+        }
+        return false;
+      });
+      cancelBtn.focus();
+    });
   }
 
   openDestSettings(): void {
@@ -315,9 +460,14 @@ export class ModalController {
               `'${preset.name}' 프리셋을 삭제할까요?`,
               '삭제',
               async () => {
-                const next = presets.filter((_, i) => i !== idx);
-                await this.ctx.onSavePresets(next);
-                this.ctx.onFeedback(`프리셋 삭제됨: ${preset.name}`, 'info');
+                const res = await this.ctx.onSavePresets({
+                  kind: 'delete',
+                  name: preset.name,
+                  index: idx,
+                });
+                if (res.ok) {
+                  this.ctx.onFeedback(`프리셋 삭제됨: ${preset.name}`, 'info');
+                }
               },
               draw,
             );
@@ -391,14 +541,21 @@ export class ModalController {
       }
       try {
         const folders = await api.validatePresetText(listArea.value);
-        const next = [...presets];
         const item = { name: presetName, folders };
-        if (editIndex !== null) {
-          next[editIndex] = item;
-        } else {
-          next.push(item);
+        const mutation: PresetMutation =
+          editIndex !== null
+            ? {
+                kind: 'update',
+                previousName: presets[editIndex]?.name ?? presetName,
+                index: editIndex,
+                preset: item,
+              }
+            : { kind: 'add', preset: item };
+        const res = await this.ctx.onSavePresets(mutation);
+        if (!res.ok) {
+          errMsg.textContent = res.error || '설정을 저장하지 못했습니다.';
+          return;
         }
-        await this.ctx.onSavePresets(next);
         this.ctx.onFeedback(`프리셋 저장됨: ${presetName}`, 'ok');
         this.closeCurrent(rerenderPresets);
       } catch (err) {
@@ -430,6 +587,11 @@ export class ModalController {
 
   openShortcuts(): void {
     let capturingAction: ShortcutAction | null = null;
+    const exitCapture = () => {
+      capturingAction = null;
+      this.frames = this.frames.filter((f) => f.kind !== 'capturing_key');
+      this.ctx.stateMachine.popModal('capturing_key');
+    };
 
     const draw = () => {
       const shortcuts = this.ctx.getShortcuts();
@@ -463,15 +625,15 @@ export class ModalController {
 
         const assignBtn = makeBtn('지정', 'btn-secondary', () => {
           capturingAction = item.action;
-          this.ctx.stateMachine.pushModal('capturing_key');
           draw();
         });
 
         const clearBtn = makeBtn('비우기', 'btn-secondary', async () => {
-          capturingAction = null;
-          this.ctx.stateMachine.popModal('capturing_key');
+          exitCapture();
           await this.ctx.onAssignShortcut(item.action, null);
-          draw();
+          if (this.frames.some((f) => f.kind === 'shortcuts')) {
+            draw();
+          }
         });
         clearBtn.disabled = !shortcuts[item.action];
 
@@ -481,8 +643,7 @@ export class ModalController {
 
       const right = card.querySelector('.modal-footer-right')!;
       const closeBtn = makeBtn('닫기 (Esc)', 'btn-primary', () => {
-        capturingAction = null;
-        this.ctx.stateMachine.popModal('capturing_key');
+        exitCapture();
         this.closeCurrent();
       });
       right.append(closeBtn);
@@ -492,8 +653,7 @@ export class ModalController {
         card,
         () => {
           if (capturingAction) {
-            capturingAction = null;
-            this.ctx.stateMachine.popModal('capturing_key');
+            exitCapture();
             draw();
           } else {
             this.closeCurrent();
@@ -502,8 +662,7 @@ export class ModalController {
         (e) => {
           if (!capturingAction) return false;
           if (e.code === 'Escape' || e.key === 'Escape') {
-            capturingAction = null;
-            this.ctx.stateMachine.popModal('capturing_key');
+            exitCapture();
             this.ctx.onFeedback('단축키 지정을 취소했습니다', 'info');
             draw();
             return true;
@@ -514,29 +673,29 @@ export class ModalController {
           const code = resolveCaptureCode(e);
           if (!code || RESERVED_CLASSIFICATION_CODES.has(code)) {
             this.ctx.onFeedback('숫자 1~9는 사진 분류 전용이라 단축키로 지정할 수 없습니다', 'err');
-            capturingAction = null;
-            this.ctx.stateMachine.popModal('capturing_key');
+            exitCapture();
             draw();
             return true;
           }
           if (RESERVED_PEEK_DEFAULT_CODES.has(code)) {
             this.ctx.onFeedback('← / → 방향키는 비교 미리보기 기본 키라 지정할 수 없습니다', 'err');
-            capturingAction = null;
-            this.ctx.stateMachine.popModal('capturing_key');
+            exitCapture();
             draw();
             return true;
           }
           if (!isBindableShortcutCode(code)) {
             this.ctx.onFeedback(`사용할 수 없는 시스템 키입니다: ${code}`, 'err');
-            capturingAction = null;
-            this.ctx.stateMachine.popModal('capturing_key');
+            exitCapture();
             draw();
             return true;
           }
           const targetAction = capturingAction;
-          capturingAction = null;
-          this.ctx.stateMachine.popModal('capturing_key');
-          void this.ctx.onAssignShortcut(targetAction, code).then(() => draw());
+          exitCapture();
+          void this.ctx.onAssignShortcut(targetAction, code).then(() => {
+            if (this.frames.some((f) => f.kind === 'shortcuts')) {
+              draw();
+            }
+          });
           return true;
         },
       );

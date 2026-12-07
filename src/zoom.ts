@@ -21,15 +21,39 @@ export function computeOneToOneScale(
   naturalH: number,
   renderedW: number,
   renderedH: number,
+  devicePixelRatio = 1,
 ): number {
   if (naturalW <= 0 || naturalH <= 0 || renderedW <= 0 || renderedH <= 0) {
     return 2;
   }
-  const ratio = Math.max(naturalW / renderedW, naturalH / renderedH);
-  if (ratio < 1.25) {
-    return 2;
-  }
-  return Math.min(MAX_ZOOM, ratio);
+  const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  return Math.max(naturalW / (renderedW * dpr), naturalH / (renderedH * dpr));
+}
+
+export function zoomToOneToOne(
+  state: ZoomState,
+  targetScale: number,
+  cursorOffsetX: number,
+  cursorOffsetY: number,
+  stageW: number,
+  stageH: number,
+  baseW: number,
+  baseH: number,
+): ZoomState {
+  const nextScale = Math.max(
+    0.05,
+    Number.isFinite(targetScale) && targetScale > 0 ? targetScale : 1,
+  );
+  const ratio = nextScale / Math.max(0.05, state.scale);
+  const rawOffsetX = cursorOffsetX - ratio * (cursorOffsetX - state.offsetX);
+  const rawOffsetY = cursorOffsetY - ratio * (cursorOffsetY - state.offsetY);
+  const clamped = clampZoomOffsets(nextScale, rawOffsetX, rawOffsetY, stageW, stageH, baseW, baseH);
+  return {
+    scale: nextScale,
+    offsetX: clamped.offsetX,
+    offsetY: clamped.offsetY,
+    isFit: false,
+  };
 }
 
 export function clampZoomOffsets(
@@ -58,8 +82,10 @@ export function zoomAroundPoint(
   stageH: number,
   baseW: number,
   baseH: number,
+  maxZoom = MAX_ZOOM,
 ): ZoomState {
-  const nextScale = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextScaleRaw));
+  const upperLimit = Math.max(MAX_ZOOM, maxZoom);
+  const nextScale = Math.max(MIN_ZOOM, Math.min(upperLimit, nextScaleRaw));
   if (nextScale <= FIT_SNAP_THRESHOLD) {
     return { ...FIT_ZOOM_STATE };
   }
@@ -75,12 +101,19 @@ export function zoomAroundPoint(
   };
 }
 
-export function formatZoomLabel(scale: number, naturalW: number, renderedW: number): string {
-  if (scale <= FIT_SNAP_THRESHOLD) {
+export function formatZoomLabel(
+  scale: number,
+  naturalW: number,
+  renderedW: number,
+  devicePixelRatio = 1,
+  isFit = false,
+): string {
+  if (isFit) {
     return '맞춤';
   }
+  const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
   if (naturalW > 0 && renderedW > 0) {
-    const actualPct = Math.round(((renderedW * scale) / naturalW) * 100);
+    const actualPct = Math.round(((renderedW * dpr * scale) / naturalW) * 100);
     if (Math.abs(actualPct - 100) <= 3) {
       return '100% (1:1)';
     }

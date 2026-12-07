@@ -98,31 +98,49 @@ pub fn save_settings_atomic(settings_path: &Path, payload: &AppSettings) -> Resu
     Ok(())
 }
 
-pub fn load_settings_raw(settings_path: &Path) -> (Option<AppSettings>, Option<String>) {
-    if !settings_path.exists() {
-        return (None, None);
-    }
-    match fs::read_to_string(settings_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
-    {
-        Some(parsed) => (Some(parsed), None),
-        None => {
+#[derive(Debug)]
+pub enum SettingsLoadStatus {
+    Loaded(AppSettings),
+    Missing,
+    CorruptRecovered { backup_path: String },
+    CorruptBackupFailed { error: String },
+    ReadError { error: String },
+}
+
+pub fn load_settings_raw(settings_path: &Path) -> SettingsLoadStatus {
+    let raw_bytes = match fs::read(settings_path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return SettingsLoadStatus::Missing;
+        }
+        Err(err) => {
+            return SettingsLoadStatus::ReadError {
+                error: err.to_string(),
+            };
+        }
+    };
+
+    let bytes = raw_bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw_bytes);
+    match serde_json::from_slice::<AppSettings>(bytes) {
+        Ok(parsed) => SettingsLoadStatus::Loaded(parsed),
+        Err(_) => {
             let stamp = Local::now().format("%Y%m%d_%H%M%S");
             let backup = format!("{}.corrupt.{}.bak", settings_path.display(), stamp);
-            let copied = fs::copy(settings_path, &backup).is_ok()
-                || fs::rename(settings_path, &backup).is_ok();
-            (None, if copied { Some(backup) } else { None })
+            if fs::copy(settings_path, &backup).is_ok()
+                || fs::rename(settings_path, &backup).is_ok()
+            {
+                SettingsLoadStatus::CorruptRecovered { backup_path: backup }
+            } else {
+                SettingsLoadStatus::CorruptBackupFailed {
+                    error: "손상된 설정 파일 백업에 실패했습니다.".to_string(),
+                }
+            }
         }
     }
 }
 
 pub fn sanitize_settings(raw: AppSettings) -> AppSettings {
-    let source_folder = if !raw.source_folder.is_empty() && Path::new(&raw.source_folder).is_dir() {
-        raw.source_folder
-    } else {
-        String::new()
-    };
+    let source_folder = raw.source_folder.trim().to_string();
 
     let mut dests = HashMap::new();
     for (k, v) in raw.destination_folders {
@@ -130,7 +148,7 @@ pub fn sanitize_settings(raw: AppSettings) -> AppSettings {
             continue;
         };
         if (1..=9).contains(&slot)
-            && Path::new(&v).is_dir()
+            && !v.trim().is_empty()
             && !is_same_path(&v, &source_folder)
         {
             dests.insert(slot.to_string(), v);
@@ -203,23 +221,58 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn saves_loads_and_recovers_corrupt_settings() {
+    fn saves_loads_recovers_and_preserves_offline_slots() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("settings.json");
 
-        assert!(matches!(load_settings_raw(&path), (None, None)));
+        assert!(matches!(load_settings_raw(&path), SettingsLoadStatus::Missing));
 
         let mut cfg = AppSettings::default();
         cfg.selected_sort_option = SORT_OPTIONS[2].to_string();
+        let offline_source = r"Z:\OfflineExternalDrive\Camera";
+        let offline_drive = r"Z:\OfflineExternalDrive\Photos";
+        cfg.source_folder = offline_source.to_string();
+        cfg.destination_folders
+            .insert("1".to_string(), offline_drive.to_string());
         save_settings_atomic(&path, &cfg).unwrap();
 
-        let (loaded, bak) = load_settings_raw(&path);
-        assert!(bak.is_none());
-        assert_eq!(loaded.unwrap().selected_sort_option, SORT_OPTIONS[2]);
+        let loaded = match load_settings_raw(&path) {
+            SettingsLoadStatus::Loaded(s) => s,
+            other => panic!("expected Loaded, got {:?}", other),
+        };
+        assert_eq!(loaded.selected_sort_option, SORT_OPTIONS[2]);
+
+        let sanitized = sanitize_settings(loaded);
+        assert_eq!(sanitized.source_folder, offline_source);
+        assert_eq!(
+            sanitized.destination_folders.get("1").map(String::as_str),
+            Some(offline_drive)
+        );
+
+        // Passing a directory as settings path yields ReadError, NOT CorruptRecovered
+        let dir_as_file = tmp.path().join("dir_settings");
+        fs::create_dir_all(&dir_as_file).unwrap();
+        assert!(matches!(
+            load_settings_raw(&dir_as_file),
+            SettingsLoadStatus::ReadError { .. }
+        ));
 
         fs::write(&path, "{bad json").unwrap();
-        let (rec, bak_path) = load_settings_raw(&path);
-        assert!(rec.is_none());
-        assert!(Path::new(&bak_path.unwrap()).exists());
+        match load_settings_raw(&path) {
+            SettingsLoadStatus::CorruptRecovered { backup_path } => {
+                assert!(Path::new(&backup_path).exists());
+            }
+            other => panic!("expected CorruptRecovered, got {:?}", other),
+        }
+
+        // Non-UTF-8 garbage bytes must ALSO trigger CorruptRecovered and preserve exact backup bytes.
+        let non_utf8 = &[0xFF, 0xFE, 0x00, 0x80];
+        fs::write(&path, non_utf8).unwrap();
+        match load_settings_raw(&path) {
+            SettingsLoadStatus::CorruptRecovered { backup_path } => {
+                assert_eq!(fs::read(&backup_path).unwrap(), non_utf8);
+            }
+            other => panic!("expected CorruptRecovered for non-UTF-8 bytes, got {:?}", other),
+        }
     }
 }

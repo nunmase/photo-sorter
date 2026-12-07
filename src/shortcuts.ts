@@ -211,19 +211,26 @@ export function resolvePeekActionFromEvent(
   shortcuts: Record<ShortcutAction, string | null>,
 ): { kind: PeekKind; triggerCode: string } | null {
   const code = resolveCaptureCode(e);
-  if (code === 'ArrowLeft' || e.key === 'ArrowLeft' || e.keyCode === 37) {
+  if (code) {
+    if (code === 'ArrowLeft') {
+      return { kind: 'prev', triggerCode: 'ArrowLeft' };
+    }
+    if (code === 'ArrowRight') {
+      return { kind: 'next', triggerCode: 'ArrowRight' };
+    }
+    if (matchesPeekCode(shortcuts.peek_prev, code)) {
+      return { kind: 'prev', triggerCode: code };
+    }
+    if (matchesPeekCode(shortcuts.peek_next, code)) {
+      return { kind: 'next', triggerCode: code };
+    }
+    return null;
+  }
+  if (e.key === 'ArrowLeft' || e.keyCode === 37) {
     return { kind: 'prev', triggerCode: 'ArrowLeft' };
   }
-  if (code === 'ArrowRight' || e.key === 'ArrowRight' || e.keyCode === 39) {
+  if (e.key === 'ArrowRight' || e.keyCode === 39) {
     return { kind: 'next', triggerCode: 'ArrowRight' };
-  }
-  if (!code) return null;
-
-  if (matchesPeekCode(shortcuts.peek_prev, code)) {
-    return { kind: 'prev', triggerCode: code };
-  }
-  if (matchesPeekCode(shortcuts.peek_next, code)) {
-    return { kind: 'next', triggerCode: code };
   }
   return null;
 }
@@ -235,6 +242,60 @@ export function matchesPeekCode(configured: string | null, eventCode: string): b
     return aliases.has(eventCode);
   }
   return configured === eventCode;
+}
+
+function aliasSetForActionCode(action: ShortcutAction, code: string): ReadonlySet<string> {
+  if (HOLD_ACTION_KEYS.has(action)) {
+    return PEEK_CODE_ALIASES[code] ?? new Set([code]);
+  }
+  return new Set([code]);
+}
+
+export function codesConflictForActions(
+  actionA: ShortcutAction,
+  codeA: string | null | undefined,
+  actionB: ShortcutAction,
+  codeB: string | null | undefined,
+): boolean {
+  if (!codeA || !codeB) return false;
+  if (codeA === codeB) return true;
+  const setA = aliasSetForActionCode(actionA, codeA);
+  const setB = aliasSetForActionCode(actionB, codeB);
+  for (const item of setA) {
+    if (setB.has(item)) return true;
+  }
+  return false;
+}
+
+const SHORTCUT_SANITIZE_PRIORITY: ShortcutAction[] = [
+  'peek_prev',
+  'peek_next',
+  'select_source_folder',
+  'select_specific_destination_folders',
+  'select_all_destination_folders',
+  'resort_folder',
+  'set_shortcuts',
+  'toggle_sorting_mode',
+  'undo_move',
+];
+
+export function sanitizeShortcutsMap(
+  raw: Partial<Record<ShortcutAction, string | null>> | null | undefined,
+): Record<ShortcutAction, string | null> {
+  const result = emptyShortcuts();
+  const accepted: ShortcutAction[] = [];
+  for (const action of SHORTCUT_SANITIZE_PRIORITY) {
+    const norm = normalizeStoredShortcut(raw?.[action] ?? null);
+    if (!norm) continue;
+    const conflicts = accepted.some((other) =>
+      codesConflictForActions(action, norm, other, result[other]),
+    );
+    if (!conflicts) {
+      result[action] = norm;
+      accepted.push(action);
+    }
+  }
+  return result;
 }
 
 const DISPLAY_LABEL_MAP: Record<string, string> = {

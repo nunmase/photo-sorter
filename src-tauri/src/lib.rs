@@ -20,6 +20,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("video", video_protocol::handle_video_protocol)
         .invoke_handler(tauri::generate_handler![
             commands::init_app,
+            commands::reload_settings,
             commands::scan_folder,
             commands::get_photo_meta,
             commands::get_photo_bytes,
@@ -27,7 +28,9 @@ pub fn run() {
             commands::clear_photo_cache,
             commands::move_photo,
             commands::undo_move,
+            commands::acknowledge_manual_recovery,
             commands::get_last_moved,
+            commands::get_move_history_count,
             commands::count_photos,
             commands::validate_preset_text,
             commands::apply_preset,

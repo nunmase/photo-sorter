@@ -54,20 +54,38 @@ export interface MoveRecord {
   filename: string;
   dest_folder: string;
   sidecar_names?: string[];
+  is_partial_recovery?: boolean;
+  restored_primary?: boolean;
+  has_manual_recovery?: boolean;
 }
 
 export interface InitAppPayload {
   startup: StartupSource;
   settings: AppSettings;
   settings_recovered: boolean;
+  settings_status?: string;
+  settings_warning?: string | null;
+  startup_scan_error?: string | null;
+  source_offline?: boolean;
   photos: string[];
   initial_index: number;
+  requested_found?: boolean;
+  resolved_filename?: string | null;
   dest_counts: Record<string, number>;
+}
+
+export interface ReloadSettingsPayload {
+  status: string;
+  settings: AppSettings | null;
+  warning: string | null;
 }
 
 export interface ScanFolderPayload {
   photos: string[];
   initial_index: number;
+  requested_found?: boolean;
+  resolved_filename?: string | null;
+  scan_dir_token?: string | null;
 }
 
 export interface PhotoMetaResponse {
@@ -77,7 +95,15 @@ export interface PhotoMetaResponse {
   mime: string;
   badge_tags: string;
   sidecars: string[];
+  preview_token: string;
 }
+
+export type PresetSaveResult = { ok: true } | { ok: false; error?: string };
+
+export type PresetMutation =
+  | { kind: 'add'; preset: FolderPreset }
+  | { kind: 'update'; previousName: string; index: number; preset: FolderPreset }
+  | { kind: 'delete'; name: string; index: number };
 
 export interface PresetApplyResult {
   slots: Record<string, string>;

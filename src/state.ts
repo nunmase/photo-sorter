@@ -2,7 +2,7 @@ import type { AppMode, ModalKind, PeekKind } from './types';
 
 export class AppStateMachine {
   private baseMode: 'idle' | 'sorting' = 'idle';
-  private busyOp: 'move' | 'undo' | null = null;
+  private busyOp: 'move' | 'undo' | 'transition' | null = null;
   private peekKind: PeekKind | null = null;
   private modalStack: ModalKind[] = [];
 
@@ -21,7 +21,7 @@ export class AppStateMachine {
     return this.busyOp !== null;
   }
 
-  get activeBusyOp(): 'move' | 'undo' | null {
+  get activeBusyOp(): 'move' | 'undo' | 'transition' | null {
     return this.busyOp;
   }
 
@@ -37,7 +37,7 @@ export class AppStateMachine {
     this.baseMode = enabled ? 'sorting' : 'idle';
   }
 
-  startBusy(op: 'move' | 'undo'): void {
+  startBusy(op: 'move' | 'undo' | 'transition'): void {
     this.peekKind = null;
     this.busyOp = op;
   }
