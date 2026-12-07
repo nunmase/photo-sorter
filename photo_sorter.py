@@ -4,7 +4,7 @@ import shutil
 import stat
 from tempfile import TemporaryDirectory
 import tkinter as tk
-from tkinter import filedialog, messagebox, Toplevel, ttk
+from tkinter import filedialog, font as tkfont, messagebox, Toplevel, ttk
 from PIL import Image, ImageOps, ImageTk, ExifTags
 import json
 import sys
@@ -42,6 +42,109 @@ def move_without_overwrite(source_path, destination_path):
                 os.chmod(destination_path, stat.S_IWRITE)
             os.unlink(destination_path)
             raise
+
+
+class _HoverTooltip:
+    """Dark hover tooltip bound safely with add='+'."""
+
+    def __init__(self, widgets, text_provider, theme, font, delay_ms=350):
+        if isinstance(widgets, tk.Widget):
+            self.widgets = [widgets]
+        else:
+            self.widgets = list(widgets)
+        self.text_provider = text_provider
+        self.theme = theme
+        self.font = font
+        self.delay_ms = delay_ms
+        self._after_id = None
+        self._tip_window = None
+        self._active_widget = None
+        self._timer_root = self.widgets[0]._root() if self.widgets else None
+
+        for widget in self.widgets:
+            widget.bind('<Enter>', lambda _e, w=widget: self._schedule(w), add='+')
+            widget.bind('<Leave>', self._hide, add='+')
+            widget.bind('<ButtonPress>', self._hide, add='+')
+            widget.bind('<Destroy>', self._on_widget_destroy, add='+')
+
+    def _schedule(self, widget):
+        self._cancel_timer()
+        self._active_widget = widget
+        owner = self._timer_root or widget._root()
+        try:
+            self._after_id = owner.after(self.delay_ms, self._show)
+        except tk.TclError:
+            self._after_id = None
+
+    def _cancel_timer(self):
+        if self._after_id is not None and self._timer_root is not None:
+            try:
+                self._timer_root.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+        self._after_id = None
+
+    def _hide(self, _event=None):
+        self._cancel_timer()
+        if self._tip_window is not None:
+            try:
+                if self._tip_window.winfo_exists():
+                    self._tip_window.destroy()
+            except tk.TclError:
+                pass
+            self._tip_window = None
+
+    def _on_widget_destroy(self, event):
+        if event.widget is self._active_widget:
+            self._hide()
+            self._active_widget = None
+
+    def _show(self):
+        self._after_id = None
+        widget = self._active_widget
+        if widget is None:
+            return
+        try:
+            if not widget.winfo_exists() or not widget.winfo_ismapped():
+                return
+            text = self.text_provider()
+        except tk.TclError:
+            return
+        if not text:
+            return
+
+        self._hide()
+        try:
+            tip = Toplevel(widget)
+            tip.overrideredirect(True)
+            tip.attributes('-topmost', True)
+            tip.configure(bg=self.theme['border_control'], padx=1, pady=1)
+            label = tk.Label(
+                tip,
+                text=text,
+                bg=self.theme['bg_surface'],
+                fg=self.theme['text_primary'],
+                font=self.font,
+                justify=tk.LEFT,
+                padx=8,
+                pady=5,
+            )
+            label.pack()
+            tip.update_idletasks()
+            req_w = tip.winfo_reqwidth()
+            req_h = tip.winfo_reqheight()
+            screen_w = widget.winfo_screenwidth()
+            screen_h = widget.winfo_screenheight()
+            x = widget.winfo_pointerx() + 12
+            y = widget.winfo_pointery() + 18
+            if x + req_w > screen_w - 8:
+                x = max(8, screen_w - req_w - 8)
+            if y + req_h > screen_h - 8:
+                y = max(8, widget.winfo_pointery() - req_h - 10)
+            tip.geometry(f'+{x}+{y}')
+            self._tip_window = tip
+        except tk.TclError:
+            self._tip_window = None
 
 
 class PhotoSorterApp:
@@ -124,9 +227,23 @@ class PhotoSorterApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("사진 분류 프로그램 1.51")
-        self.root.geometry("1080x720")  # 창 크기 조정
+        self.root.title("사진 분류 프로그램 1.52")
+        screen_w = max(640, self.root.winfo_screenwidth())
+        screen_h = max(480, self.root.winfo_screenheight())
+        init_w = min(1080, max(640, screen_w - 80))
+        init_h = min(720, max(480, screen_h - 100))
+        self._initial_width = init_w
+        self.root.geometry(f"{init_w}x{init_h}")  # 창 크기 조정
+        self.root.minsize(520, 400)
         self.root.configure(bg=self.THEME['bg_chrome'])
+
+        self._tk_fonts = {k: tkfont.Font(root=self.root, font=v) for k, v in self.FONTS.items()}
+        self._layout_job = None
+        self._toolbar_wrapped = None
+        self._dest_bar_cols = None
+        self._dest_popup_resize_job = None
+        self._tooltips = []
+        self._full_photo_meta_text = ""
 
         self.source_folder = ""
         self.destination_folders = {}
@@ -190,6 +307,7 @@ class PhotoSorterApp:
         # 설정 불러오기
         self.load_settings()
         self.update_labels()
+        self.root.after_idle(self._refresh_responsive_layout)
 
     def get_settings_path(self):
         # 실행 파일의 경로를 안전하게 가져오기 위해 수정
@@ -464,6 +582,92 @@ class PhotoSorterApp:
         btn.bind('<Leave>', on_leave)
         return btn
 
+    def _measure_text(self, text, font_key='meta'):
+        if not text:
+            return 0
+        font_obj = getattr(self, '_tk_fonts', {}).get(font_key)
+        if font_obj is not None:
+            try:
+                return font_obj.measure(text)
+            except tk.TclError:
+                pass
+        return len(text) * 8
+
+    def _fit_text_px(self, text, max_px, font_key='meta'):
+        if not text:
+            return ''
+        if max_px <= 0:
+            return '…'
+        if self._measure_text(text, font_key) <= max_px:
+            return text
+        if self._measure_text('…', font_key) > max_px:
+            return '…'
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self._measure_text(f"{text[:mid]}…", font_key) <= max_px:
+                lo = mid
+            else:
+                hi = mid - 1
+        return f"{text[:lo]}…"
+
+    def _fit_path_px(self, path, max_px, font_key='meta'):
+        if not path:
+            return '없음'
+        if self._measure_text(path, font_key) <= max_px:
+            return path
+        norm = os.path.normpath(path)
+        tail = os.path.basename(norm) or norm
+        suffix = f"...\\{tail}"
+        if self._measure_text(suffix, font_key) <= max_px:
+            lo, hi = 0, max(0, len(path) - len(tail))
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if self._measure_text(f"{path[:mid]}{suffix}", font_key) <= max_px:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return f"{path[:lo]}{suffix}"
+        if self._measure_text(tail, font_key) <= max_px:
+            return tail
+        return self._fit_text_px(tail, max_px, font_key)
+
+    def _get_container_width(self, widget, fallback_pad=28):
+        if widget is not None:
+            try:
+                if widget.winfo_exists():
+                    w = widget.winfo_width()
+                    if w > 50:
+                        return w
+            except tk.TclError:
+                pass
+        try:
+            if self.root.winfo_exists():
+                rw = self.root.winfo_width()
+                if rw > 50:
+                    return max(200, rw - fallback_pad)
+        except tk.TclError:
+            pass
+        return max(200, getattr(self, '_initial_width', 1080) - fallback_pad)
+
+    def _add_tooltip(self, widgets, text_provider, font_key='ui'):
+        tip = _HoverTooltip(widgets, text_provider, self.THEME, self.FONTS.get(font_key, self.FONTS['ui']))
+        self._tooltips.append(tip)
+        return tip
+
+    def _fit_popup_geometry(self, popup, min_w, min_h, pref_w=None, pref_h=None):
+        popup.update_idletasks()
+        screen_w = max(640, popup.winfo_screenwidth())
+        screen_h = max(480, popup.winfo_screenheight())
+        req_w = max(min_w, pref_w if pref_w is not None else popup.winfo_reqwidth())
+        req_h = max(min_h, pref_h if pref_h is not None else (popup.winfo_reqheight() + 10))
+        max_w = max(min_w, screen_w - 80)
+        max_h = max(min_h, screen_h - 100)
+        target_w = min(req_w, max_w)
+        target_h = min(req_h, max_h)
+        popup.geometry(f"{target_w}x{target_h}")
+        popup.minsize(min(min_w, target_w), min(min_h, target_h))
+
     @staticmethod
     def _shorten_path(path, max_len=36):
         if not path:
@@ -483,28 +687,29 @@ class PhotoSorterApp:
         return f"{name[:max_len - 1]}…"
 
     def setup_ui(self):
-        # 1단: 상단 헤더 (핵심 액션 + 메타 정보 바)
+        # 1단: 상단 헤더 (반응형 툴바 + 메타 정보 바)
         self.button_frame = tk.Frame(self.root, bg=self.THEME['bg_chrome'])
         self.button_frame.pack(fill=tk.X, padx=14, pady=(10, 8))
 
-        self.source_folder_button = self._make_button(self.button_frame, "원본 폴더", self.select_source_folder)
+        self._toolbar_left = tk.Frame(self.button_frame, bg=self.THEME['bg_chrome'])
+        self.source_folder_button = self._make_button(self._toolbar_left, "원본 폴더", self.select_source_folder)
         self.source_folder_button.pack(side=tk.LEFT, padx=(0, 6))
-        self.specific_dest_button = self._make_button(self.button_frame, "분류 폴더", self.select_specific_destination_folders)
+        self.specific_dest_button = self._make_button(self._toolbar_left, "분류 폴더", self.select_specific_destination_folders)
         self.specific_dest_button.pack(side=tk.LEFT, padx=(0, 6))
-        self.shortcuts_button = self._make_button(self.button_frame, "단축키", self.set_shortcuts)
+        self.shortcuts_button = self._make_button(self._toolbar_left, "단축키", self.set_shortcuts)
         self.shortcuts_button.pack(side=tk.LEFT, padx=(0, 10))
 
-        tk.Frame(self.button_frame, bg=self.THEME['border_subtle'], width=1, height=22).pack(side=tk.LEFT, padx=(0, 10))
+        tk.Frame(self._toolbar_left, bg=self.THEME['border_subtle'], width=1, height=22).pack(side=tk.LEFT, padx=(0, 10))
 
         tk.Label(
-            self.button_frame,
+            self._toolbar_left,
             text="정렬",
             bg=self.THEME['bg_chrome'],
             fg=self.THEME['text_secondary'],
             font=self.FONTS['ui'],
         ).pack(side=tk.LEFT, padx=(0, 6))
         self.sort_option_menu = ttk.Combobox(
-            self.button_frame,
+            self._toolbar_left,
             textvariable=self.selected_sort_option,
             values=self.sort_options,
             state='readonly',
@@ -515,23 +720,24 @@ class PhotoSorterApp:
         self.sort_option_menu.pack(side=tk.LEFT)
         self.sort_option_menu.bind('<<ComboboxSelected>>', self.on_sort_option_changed)
 
+        self._toolbar_right = tk.Frame(self.button_frame, bg=self.THEME['bg_chrome'])
+        self.undo_button = self._make_button(
+            self._toolbar_right,
+            "실행 취소",
+            self.undo_move,
+            padx=12,
+        )
+        self.undo_button.pack(side=tk.LEFT, padx=(0, 8))
+
         self.sort_button = self._make_button(
-            self.button_frame,
+            self._toolbar_right,
             "분류 시작",
             self.toggle_sorting_mode,
             variant='primary',
             padx=14,
             font=self.FONTS['ui_bold'],
         )
-        self.sort_button.pack(side=tk.RIGHT)
-
-        self.undo_button = self._make_button(
-            self.button_frame,
-            "실행 취소",
-            self.undo_move,
-            padx=12,
-        )
-        self.undo_button.pack(side=tk.RIGHT, padx=(0, 8))
+        self.sort_button.pack(side=tk.LEFT)
 
         self.shortcut_action_buttons = {
             'select_source_folder': (self.source_folder_button, "원본 폴더"),
@@ -544,11 +750,14 @@ class PhotoSorterApp:
 
         self.meta_bar = tk.Frame(self.root, bg=self.THEME['bg_meta'])
         self.meta_bar.pack(fill=tk.X)
-        meta_inner = tk.Frame(self.meta_bar, bg=self.THEME['bg_meta'])
-        meta_inner.pack(fill=tk.X, padx=14, pady=5)
+        self.meta_inner = tk.Frame(self.meta_bar, bg=self.THEME['bg_meta'])
+        self.meta_inner.pack(fill=tk.X, padx=14, pady=5)
+        self.meta_inner.columnconfigure(0, weight=0)
+        self.meta_inner.columnconfigure(1, weight=1)
+        self.meta_inner.columnconfigure(2, weight=0)
 
         self.mode_badge = tk.Label(
-            meta_inner,
+            self.meta_inner,
             text="대기",
             bg=self.THEME['badge_idle_bg'],
             fg=self.THEME['badge_idle_fg'],
@@ -556,27 +765,31 @@ class PhotoSorterApp:
             padx=8,
             pady=2,
         )
-        self.mode_badge.pack(side=tk.LEFT, padx=(0, 10))
+        self.mode_badge.grid(row=0, column=0, sticky='w', padx=(0, 10))
 
         self.info_label = tk.Label(
-            meta_inner,
+            self.meta_inner,
             text="원본 폴더: 없음  ·  분류 폴더: 0/9",
             bg=self.THEME['bg_meta'],
             fg=self.THEME['text_secondary'],
             font=self.FONTS['meta'],
             anchor='w',
+            width=1,
         )
-        self.info_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.info_label.grid(row=0, column=1, sticky='ew', padx=(0, 12))
 
         self.photo_meta_label = tk.Label(
-            meta_inner,
+            self.meta_inner,
             text="사진 없음",
             bg=self.THEME['bg_meta'],
             fg=self.THEME['text_primary'],
             font=self.FONTS['meta'],
             anchor='e',
         )
-        self.photo_meta_label.pack(side=tk.RIGHT)
+        self.photo_meta_label.grid(row=0, column=2, sticky='e')
+
+        self._add_tooltip(self.info_label, lambda: self.source_folder, font_key='meta')
+        self._add_tooltip(self.photo_meta_label, lambda: self._full_photo_meta_text, font_key='meta')
 
         tk.Frame(self.root, bg=self.THEME['border_subtle'], height=1).pack(fill=tk.X)
 
@@ -591,8 +804,6 @@ class PhotoSorterApp:
 
         for idx in range(9):
             slot_num = idx + 1
-            self.dest_bar_frame.columnconfigure(idx, weight=1, uniform='dest_slot')
-
             card = tk.Frame(
                 self.dest_bar_frame,
                 bg=self.THEME['bg_slot_empty'],
@@ -603,7 +814,6 @@ class PhotoSorterApp:
                 padx=6,
                 pady=5,
             )
-            card.grid(row=0, column=idx, sticky='ew', padx=3)
 
             keycap = tk.Label(
                 card,
@@ -623,6 +833,7 @@ class PhotoSorterApp:
                 fg=self.THEME['text_muted'],
                 font=self.FONTS['ui'],
                 anchor='w',
+                width=1,
             )
             name_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
@@ -651,30 +862,41 @@ class PhotoSorterApp:
                 widget.bind('<Enter>', on_slot_enter)
                 widget.bind('<Leave>', on_slot_leave)
 
+            self._add_tooltip(
+                (card, keycap, name_label),
+                lambda num=slot_num: self._get_slot_tooltip_text(num),
+                font_key='ui',
+            )
+
         self.status_bar = tk.Frame(self.bottom_frame, bg=self.THEME['bg_status'])
         self.status_bar.pack(fill=tk.X)
-        status_inner = tk.Frame(self.status_bar, bg=self.THEME['bg_status'])
-        status_inner.pack(fill=tk.X, padx=14, pady=6)
+        self.status_inner = tk.Frame(self.status_bar, bg=self.THEME['bg_status'])
+        self.status_inner.pack(fill=tk.X, padx=14, pady=6)
+        self.status_inner.columnconfigure(0, weight=1)
+        self.status_inner.columnconfigure(1, weight=0)
 
         self.feedback_label = tk.Label(
-            status_inner,
+            self.status_inner,
             text=self.last_feedback[0],
             bg=self.THEME['bg_status'],
             fg=self.THEME['text_secondary'],
             font=self.FONTS['meta'],
             anchor='w',
+            width=1,
         )
-        self.feedback_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.feedback_label.grid(row=0, column=0, sticky='ew', padx=(0, 12))
 
         self.history_label = tk.Label(
-            status_inner,
+            self.status_inner,
             text="되돌리기 가능: 0건",
             bg=self.THEME['bg_status'],
             fg=self.THEME['text_muted'],
             font=self.FONTS['meta'],
             anchor='e',
         )
-        self.history_label.pack(side=tk.RIGHT)
+        self.history_label.grid(row=0, column=1, sticky='e')
+
+        self._add_tooltip(self.feedback_label, lambda: self.last_feedback[0], font_key='meta')
 
         # 2단: 중앙 다크 사진 스테이지 (남은 공간을 채우며 창 축소 시 스테이지만 줄어듦)
         self.stage_frame = tk.Frame(self.root, bg=self.THEME['bg_stage'])
@@ -687,22 +909,128 @@ class PhotoSorterApp:
             fg=self.THEME['text_secondary'],
             font=self.FONTS['empty_body'],
             justify=tk.CENTER,
+            wraplength=760,
         )
         self.image_label.pack(expand=True, fill=tk.BOTH)
+
+        self._relayout_toolbar()
+        self._relayout_dest_bar()
 
         self.root.bind("<KeyPress>", self.handle_keypress)
         self.root.bind("<Configure>", self.on_resize)  # 창 크기 변경 이벤트 바인딩
 
-    def _set_feedback(self, message, tone='secondary'):
-        self.last_feedback = (message, tone)
+    def _get_slot_tooltip_text(self, folder_number):
+        folder_path = self.destination_folders.get(folder_number)
+        if folder_path:
+            folder_name = os.path.basename(os.path.normpath(folder_path)) or folder_path
+            return f"[{folder_number}] {folder_name}\n{folder_path}"
+        return f"[{folder_number}] 미지정 · 클릭하여 분류 폴더 연결"
+
+    def _relayout_toolbar(self, avail_w=None):
+        if not hasattr(self, 'button_frame') or not self.button_frame.winfo_exists():
+            return
+        if avail_w is None:
+            avail_w = self._get_container_width(self.button_frame, fallback_pad=28)
+        self._toolbar_left.update_idletasks()
+        self._toolbar_right.update_idletasks()
+        needed_w = self._toolbar_left.winfo_reqwidth() + self._toolbar_right.winfo_reqwidth() + 24
+        should_wrap = avail_w < needed_w
+        if should_wrap == self._toolbar_wrapped:
+            return
+        self._toolbar_wrapped = should_wrap
+        self._toolbar_left.grid_forget()
+        self._toolbar_right.grid_forget()
+        self.button_frame.columnconfigure(0, weight=1)
+        self.button_frame.columnconfigure(1, weight=0)
+        if should_wrap:
+            self._toolbar_left.grid(row=0, column=0, columnspan=2, sticky='w')
+            self._toolbar_right.grid(row=1, column=0, columnspan=2, sticky='e', pady=(6, 0))
+        else:
+            self._toolbar_left.grid(row=0, column=0, sticky='w')
+            self._toolbar_right.grid(row=0, column=1, sticky='e')
+
+    def _relayout_dest_bar(self, bar_w=None):
+        if bar_w is None:
+            bar_w = self._get_container_width(self.dest_bar_frame, fallback_pad=24)
+        cols = 9 if bar_w >= 860 else 5
+        if cols != self._dest_bar_cols and self.dest_slot_widgets:
+            self._dest_bar_cols = cols
+            for col_idx in range(9):
+                self.dest_bar_frame.columnconfigure(col_idx, weight=0, uniform='')
+            for col_idx in range(cols):
+                self.dest_bar_frame.columnconfigure(col_idx, weight=1, uniform='dest_slot')
+            for idx in range(9):
+                slot_num = idx + 1
+                card = self.dest_slot_widgets[slot_num]['card']
+                if cols == 9:
+                    card.grid(row=0, column=idx, sticky='ew', padx=3, pady=0)
+                else:
+                    row = 0 if idx < 5 else 1
+                    col = idx if idx < 5 else idx - 5
+                    pady = (0, 4) if row == 0 else 0
+                    card.grid(row=row, column=col, sticky='ew', padx=3, pady=pady)
+        return bar_w, cols
+
+    def _refresh_feedback_label(self):
+        if not hasattr(self, 'feedback_label') or not self.feedback_label.winfo_exists():
+            return
+        message, tone = self.last_feedback
         color_map = {
             'ok': self.THEME['status_ok'],
             'info': self.THEME['status_info'],
             'err': self.THEME['status_err'],
             'secondary': self.THEME['text_secondary'],
         }
-        if hasattr(self, 'feedback_label') and self.feedback_label.winfo_exists():
-            self.feedback_label.config(text=message, fg=color_map.get(tone, self.THEME['text_secondary']))
+        inner_w = self._get_container_width(getattr(self, 'status_inner', None), fallback_pad=28)
+        hist_w = 120
+        if hasattr(self, 'history_label') and self.history_label.winfo_exists():
+            hist_w = max(self.history_label.winfo_width(), self.history_label.winfo_reqwidth(), 90)
+        budget = max(100, inner_w - hist_w - 20)
+        display_msg = self._fit_text_px(message, budget, 'meta')
+        self.feedback_label.config(text=display_msg, fg=color_map.get(tone, self.THEME['text_secondary']))
+
+    def _refresh_info_label(self):
+        if not hasattr(self, 'info_label') or not self.info_label.winfo_exists():
+            return
+        dest_count = len(self.destination_folders)
+        prefix = "원본 폴더: "
+        suffix = f"  ·  분류 폴더: {dest_count}/9"
+        if not self.source_folder:
+            self.info_label.config(text=f"{prefix}없음{suffix}")
+            return
+        inner_w = self._get_container_width(getattr(self, 'meta_inner', None), fallback_pad=28)
+        badge_w = 44
+        if hasattr(self, 'mode_badge') and self.mode_badge.winfo_exists():
+            badge_w = max(self.mode_badge.winfo_width(), self.mode_badge.winfo_reqwidth(), 44)
+        meta_w = 60
+        if hasattr(self, 'photo_meta_label') and self.photo_meta_label.winfo_exists():
+            meta_w = max(self.photo_meta_label.winfo_width(), self.photo_meta_label.winfo_reqwidth(), 60)
+        info_budget = max(120, inner_w - badge_w - meta_w - 28)
+        fixed_px = self._measure_text(prefix + suffix, 'meta')
+        path_budget = max(60, info_budget - fixed_px)
+        source_text = self._fit_path_px(self.source_folder, path_budget, 'meta')
+        self.info_label.config(text=f"{prefix}{source_text}{suffix}")
+
+    def _refresh_responsive_layout(self):
+        self._layout_job = None
+        if not self.root.winfo_exists():
+            return
+        self._relayout_toolbar()
+        self.update_destination_bar()
+        self._update_photo_meta()
+        self._refresh_feedback_label()
+        if (
+            hasattr(self, 'stage_frame')
+            and self.stage_frame.winfo_exists()
+            and hasattr(self, 'image_label')
+            and self.image_label.winfo_exists()
+        ):
+            stage_w = self._get_container_width(self.stage_frame, fallback_pad=32)
+            self.image_label.config(wraplength=max(240, stage_w - 48))
+
+    def _set_feedback(self, message, tone='secondary'):
+        self.last_feedback = (message, tone)
+        self._refresh_feedback_label()
 
     def _format_button_with_shortcut(self, base_text, func_name):
         key = self.shortcuts.get(func_name)
@@ -725,20 +1053,31 @@ class PhotoSorterApp:
             if undo_key:
                 hint = f"{hint}  ·  단축키 {undo_key}"
             self.history_label.config(text=hint)
+        if hasattr(self, '_toolbar_left'):
+            self._relayout_toolbar()
+        self._refresh_feedback_label()
 
     def _update_photo_meta(self):
         if self.photo_list and 0 <= self.current_photo_index < len(self.photo_list):
             filename = self.photo_list[self.current_photo_index]
+            idx_part = f"{self.current_photo_index + 1} / {len(self.photo_list)}  ·  "
             dim_part = (
                 f"  ·  {self.current_photo_dimensions[0]}×{self.current_photo_dimensions[1]}"
                 if self.current_photo_dimensions
                 else ""
             )
-            self.photo_meta_label.config(
-                text=f"{self.current_photo_index + 1} / {len(self.photo_list)}  ·  {filename}{dim_part}",
-                fg=self.THEME['text_primary'],
-            )
+            full_text = f"{idx_part}{filename}{dim_part}"
+            self._full_photo_meta_text = full_text
+            inner_w = self._get_container_width(getattr(self, 'meta_inner', None), fallback_pad=28)
+            photo_budget = max(220, int(inner_w * 0.45))
+            if self._measure_text(full_text, 'meta') <= photo_budget:
+                shown_text = full_text
+            else:
+                name_budget = max(60, photo_budget - self._measure_text(f"{idx_part}{dim_part}", 'meta'))
+                shown_text = f"{idx_part}{self._fit_text_px(filename, name_budget, 'meta')}{dim_part}"
+            self.photo_meta_label.config(text=shown_text, fg=self.THEME['text_primary'])
         else:
+            self._full_photo_meta_text = ""
             self.photo_meta_label.config(text="사진 없음", fg=self.THEME['text_muted'])
             if getattr(self, 'photo_image', None) is None and hasattr(self, 'image_label'):
                 if not self.source_folder:
@@ -753,13 +1092,17 @@ class PhotoSorterApp:
                         "다른 원본 폴더를 선택하거나 [실행 취소]로 직전 이동을 되돌릴 수 있습니다"
                     )
                 self.image_label.config(image='', text=empty_text, fg=self.THEME['text_secondary'])
+        self._refresh_info_label()
 
     def update_destination_bar(self):
+        bar_w, cols = self._relayout_dest_bar()
+        card_w = max(72, (bar_w - 6 * cols) // cols)
+        name_budget = max(28, card_w - 46)
         for slot_num, slot in self.dest_slot_widgets.items():
             folder_path = self.destination_folders.get(slot_num)
             if folder_path:
                 folder_name = os.path.basename(os.path.normpath(folder_path)) or folder_path
-                display_name = self._shorten_name(folder_name)
+                display_name = self._fit_text_px(folder_name, name_budget, 'ui')
                 base_bg = self.THEME['bg_slot']
                 hover_bg = self.THEME['bg_slot_hover']
                 border = self.THEME['accent_solid'] if self.is_sorting_mode else self.THEME['border_slot']
@@ -823,9 +1166,7 @@ class PhotoSorterApp:
             self.load_photos()
 
     def update_labels(self):
-        source_text = self._shorten_path(self.source_folder) if self.source_folder else '없음'
-        dest_count = len(self.destination_folders)
-        self.info_label.config(text=f"원본 폴더: {source_text}  ·  분류 폴더: {dest_count}/9")
+        self._refresh_info_label()
         self.update_destination_bar()
         self._update_shortcut_hints()
         self._update_photo_meta()
@@ -928,7 +1269,7 @@ class PhotoSorterApp:
                             Image.LANCZOS,
                         )
                         try:
-                            self.photo_image = ImageTk.PhotoImage(resized)
+                            self.photo_image = ImageTk.PhotoImage(resized, master=self.root)
                         finally:
                             resized.close()
                     finally:
@@ -962,6 +1303,9 @@ class PhotoSorterApp:
     def on_resize(self, event):
         if event.widget is not self.root:
             return
+        if self._layout_job is not None:
+            self.root.after_cancel(self._layout_job)
+        self._layout_job = self.root.after(40, self._refresh_responsive_layout)
         # 이전에 예약된 작업이 있으면 취소
         if self.resize_job is not None:
             self.root.after_cancel(self.resize_job)
@@ -1001,13 +1345,7 @@ class PhotoSorterApp:
             return
 
         if folder_labels:
-            for idx, label in enumerate(folder_labels, start=1):
-                if label is not None and label.winfo_exists():
-                    path = self.destination_folders.get(idx)
-                    label.config(
-                        text=f"분류 폴더 {idx}: {path if path else '선택되지 않음'}",
-                        fg=self.THEME['text_primary'] if path else self.THEME['text_muted'],
-                    )
+            self._refresh_dest_popup_labels()
 
         self.update_labels()  # 레이블 업데이트
         self.save_settings()
@@ -1022,7 +1360,46 @@ class PhotoSorterApp:
             parent.lift()
             parent.focus_set()
 
+    def _refresh_dest_popup_labels(self):
+        if (
+            self._dest_popup is None
+            or not self._dest_popup.winfo_exists()
+            or not self._dest_folder_labels
+        ):
+            return
+        popup_w = self._dest_popup.winfo_width()
+        if popup_w <= 50:
+            popup_w = max(520, self._dest_popup.winfo_reqwidth(), 680)
+        col1_px = max(140, popup_w - 205)
+        for idx, label in enumerate(self._dest_folder_labels, start=1):
+            if label is None or not label.winfo_exists():
+                continue
+            path = self.destination_folders.get(idx)
+            prefix = f"분류 폴더 {idx}: "
+            if path:
+                prefix_px = self._measure_text(prefix, 'ui')
+                short_path = self._fit_path_px(path, max(60, col1_px - prefix_px), 'ui')
+                label.config(text=f"{prefix}{short_path}", fg=self.THEME['text_primary'])
+            else:
+                label.config(text=f"{prefix}선택되지 않음", fg=self.THEME['text_muted'])
+
+    def _on_dest_popup_configure(self, event, popup):
+        if event.widget is not popup:
+            return
+        if self._dest_popup_resize_job is not None:
+            try:
+                self.root.after_cancel(self._dest_popup_resize_job)
+            except tk.TclError:
+                pass
+        self._dest_popup_resize_job = self.root.after(40, self._refresh_dest_popup_labels)
+
     def _close_destination_popup(self, popup):
+        if self._dest_popup_resize_job is not None:
+            try:
+                self.root.after_cancel(self._dest_popup_resize_job)
+            except tk.TclError:
+                pass
+            self._dest_popup_resize_job = None
         if self._dest_popup is popup:
             self._dest_popup = None
             self._dest_folder_labels = None
@@ -1038,8 +1415,6 @@ class PhotoSorterApp:
 
         popup = Toplevel(self.root)
         popup.title("분류 폴더 선택")
-        popup.geometry("660x500")
-        popup.minsize(520, 460)
         popup.configure(bg=self.THEME['bg_chrome'])
         popup.transient(self.root)
         popup.grab_set()
@@ -1072,14 +1447,16 @@ class PhotoSorterApp:
 
             folder_label = tk.Label(
                 popup,
-                text=f"분류 폴더 {i}: {self.destination_folders.get(i, '선택되지 않음')}",
+                text=f"분류 폴더 {i}: 선택되지 않음",
                 bg=self.THEME['bg_chrome'],
-                fg=self.THEME['text_primary'] if i in self.destination_folders else self.THEME['text_muted'],
+                fg=self.THEME['text_muted'],
                 font=self.FONTS['ui'],
                 anchor='w',
+                width=1,
             )
             folder_label.grid(row=i, column=1, sticky='ew', padx=4, pady=5)
             folder_labels.append(folder_label)  # 레이블 저장
+            self._add_tooltip(folder_label, lambda slot=i: self.destination_folders.get(slot, ''), font_key='ui')
 
             self._make_button(
                 popup,
@@ -1135,10 +1512,15 @@ class PhotoSorterApp:
         self._dest_popup = popup
         self._dest_folder_labels = folder_labels
         self._dest_batch_button = batch_button
+        self._fit_popup_geometry(popup, min_w=520, min_h=460, pref_w=680)
+        self._refresh_dest_popup_labels()
+        popup.bind("<Configure>", lambda e, p=popup: self._on_dest_popup_configure(e, p))
 
     def clear_specific_folder(self, folder_number, folder_label):
         self.destination_folders.pop(folder_number, None)
-        if folder_label is not None and folder_label.winfo_exists():
+        if self._dest_popup is not None and self._dest_popup.winfo_exists():
+            self._refresh_dest_popup_labels()
+        elif folder_label is not None and folder_label.winfo_exists():
             folder_label.config(
                 text=f"분류 폴더 {folder_number}: 선택되지 않음",
                 fg=self.THEME['text_muted'],
@@ -1155,12 +1537,15 @@ class PhotoSorterApp:
         if result == 'yes':
             self.destination_folders.clear()
             # 폴더 레이블 업데이트
-            for i, label in enumerate(folder_labels, start=1):
-                if label is not None and label.winfo_exists():
-                    label.config(
-                        text=f"분류 폴더 {i}: 선택되지 않음",
-                        fg=self.THEME['text_muted'],
-                    )
+            if self._dest_popup is not None and self._dest_popup.winfo_exists():
+                self._refresh_dest_popup_labels()
+            else:
+                for i, label in enumerate(folder_labels, start=1):
+                    if label is not None and label.winfo_exists():
+                        label.config(
+                            text=f"분류 폴더 {i}: 선택되지 않음",
+                            fg=self.THEME['text_muted'],
+                        )
             self.update_labels()  # 메인 윈도우의 레이블 업데이트
             self.save_settings()  # 설정 저장
             self._set_feedback("모든 분류 폴더를 초기화했습니다", 'info')
@@ -1178,7 +1563,9 @@ class PhotoSorterApp:
         )
         if folder:
             self.destination_folders[folder_number] = folder
-            if folder_label is not None and folder_label.winfo_exists():
+            if self._dest_popup is not None and self._dest_popup.winfo_exists():
+                self._refresh_dest_popup_labels()
+            elif folder_label is not None and folder_label.winfo_exists():
                 folder_label.config(
                     text=f"분류 폴더 {folder_number}: {folder}",
                     fg=self.THEME['text_primary'],
@@ -1325,7 +1712,6 @@ class PhotoSorterApp:
 
         popup = Toplevel(self.root)
         popup.title("단축키 설정")
-        popup.geometry("500x370")
         popup.configure(bg=self.THEME['bg_chrome'])
         popup.transient(self.root)
         popup.grab_set()
@@ -1398,6 +1784,7 @@ class PhotoSorterApp:
             )
             clear_button.grid(row=row_idx, column=3, padx=(4, 14), pady=6)
 
+        popup.rowconfigure(len(functions) + 2, minsize=40)
         close_button = self._make_button(
             popup,
             "닫기",
@@ -1406,6 +1793,7 @@ class PhotoSorterApp:
             pady=4,
         )
         close_button.grid(row=len(functions) + 2, column=2, columnspan=2, sticky='e', padx=14, pady=(12, 12))
+        self._fit_popup_geometry(popup, min_w=500, min_h=360, pref_w=520)
 
     def clear_shortcut(self, func_name, key_label):
         prev_key = self.shortcuts.get(func_name)

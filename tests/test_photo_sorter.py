@@ -1080,3 +1080,87 @@ class UiLayoutAndControlsTests(unittest.TestCase):
             app.select_all_destination_folders()
         self.assertNotIn('initialdir', mock_ask.call_args_list[0].kwargs)
         self.assertEqual(mock_ask.call_args_list[1].kwargs.get('initialdir'), str(external))
+
+    def test_responsive_path_truncation_toolbar_wrap_and_dest_bar_reflow(self):
+        long_nested = (
+            self.base
+            / 'very_long_event_archive_folder_name'
+            / 'nested_day_one_session'
+            / 'sub_gallery_alpha'
+            / 'source_photos'
+        )
+        long_nested.mkdir(parents=True)
+        Image.new('RGB', (40, 20), 'red').save(long_nested / 'sample_photo_file.jpg', format='JPEG')
+        dest1 = self.base / '긴분류폴더이름테스트용'
+        dest1.mkdir()
+
+        app = self._new_app()
+        app.source_folder = str(long_nested)
+        app.destination_folders = {1: str(dest1)}
+        app.load_photos()
+        app.update_labels()
+
+        app.root.geometry('1400x720+-2000+-2000')
+        app.root.update()
+        app._refresh_responsive_layout()
+        app.root.update()
+
+        self.assertEqual(int(app._toolbar_left.grid_info()['row']), 0)
+        self.assertEqual(int(app._toolbar_right.grid_info()['row']), 0)
+        self.assertEqual(app._dest_bar_cols, 9)
+        self.assertEqual(int(app.dest_slot_widgets[6]['card'].grid_info()['row']), 0)
+        wide_info_text = app.info_label.cget('text')
+        self.assertIn(str(long_nested), wide_info_text)
+        self.assertLessEqual(
+            app.photo_meta_label.winfo_x() + app.photo_meta_label.winfo_width(),
+            app.root.winfo_width(),
+        )
+
+        app.root.geometry('600x520+-2000+-2000')
+        app.root.update()
+        app._refresh_responsive_layout()
+        app.root.update()
+
+        self.assertEqual(int(app._toolbar_left.grid_info()['row']), 0)
+        self.assertEqual(int(app._toolbar_right.grid_info()['row']), 1)
+        self.assertEqual(app._dest_bar_cols, 5)
+        self.assertEqual(int(app.dest_slot_widgets[5]['card'].grid_info()['row']), 0)
+        self.assertEqual(int(app.dest_slot_widgets[6]['card'].grid_info()['row']), 1)
+        self.assertEqual(int(app.dest_slot_widgets[6]['card'].grid_info()['column']), 0)
+        narrow_info_text = app.info_label.cget('text')
+        self.assertGreater(len(wide_info_text), len(narrow_info_text))
+        self.assertLessEqual(
+            app.photo_meta_label.winfo_x() + app.photo_meta_label.winfo_width(),
+            app.root.winfo_width(),
+        )
+        self.assertLessEqual(
+            app.history_label.winfo_x() + app.history_label.winfo_width(),
+            app.root.winfo_width(),
+        )
+
+    def test_destination_popup_long_path_does_not_clip_action_buttons(self):
+        very_long_dest = self.base / ('folder_segment_' * 6 + 'end') / 'final_target'
+        very_long_dest.mkdir(parents=True)
+
+        app = self._new_app()
+        app.destination_folders = {1: str(very_long_dest)}
+        app.update_labels()
+        app.select_specific_destination_folders()
+        popup = app._dest_popup
+        popup.geometry('560x500+-2000+-2000')
+        app.root.update()
+        app._refresh_dest_popup_labels()
+        app.root.update()
+
+        label_text = app._dest_folder_labels[0].cget('text')
+        self.assertIn('...', label_text)
+        self.assertTrue(label_text.endswith('final_target'))
+        popup_width = popup.winfo_width()
+        row_buttons = [
+            w for w in popup.winfo_children()
+            if isinstance(w, tk.Button) and w.cget('text') in ('선택', '비우기')
+        ]
+        self.assertEqual(len(row_buttons), 18)
+        for btn in row_buttons:
+            self.assertGreaterEqual(btn.winfo_x(), 0)
+            self.assertLessEqual(btn.winfo_x() + btn.winfo_width(), popup_width)
