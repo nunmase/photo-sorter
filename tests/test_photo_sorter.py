@@ -167,7 +167,7 @@ class ShortcutRegressionTests(unittest.TestCase):
         app.root.update()
 
         labels = {k: v.cget('text') for k, v in app.shortcut_key_labels.items()}
-        self.assertEqual(len(labels), 7)
+        self.assertEqual(len(labels), 9)
         for text in labels.values():
             self.assertEqual(text, '현재 단축키: 없음')
             self.assertNotIn('None', text)
@@ -564,6 +564,8 @@ class ShortcutRegressionTests(unittest.TestCase):
                 'set_shortcuts': 'Tab',
                 'toggle_sorting_mode': 'KP_1',
                 'undo_move': 'BackSpace',
+                'peek_prev': 'Left',
+                'peek_next': 'Right',
             },
             'selected_sort_option': '파일 이름 오름차순',
         }
@@ -577,8 +579,10 @@ class ShortcutRegressionTests(unittest.TestCase):
         self.assertIsNone(app.shortcuts['set_shortcuts'])
         self.assertIsNone(app.shortcuts['toggle_sorting_mode'])
         self.assertEqual(app.shortcuts['undo_move'], 'BackSpace')
+        self.assertIsNone(app.shortcuts['peek_prev'])
+        self.assertIsNone(app.shortcuts['peek_next'])
 
-        for blocked in ('Control_L', 'Caps_Lock', 'Return', 'Escape', 'Tab', 'KP_1'):
+        for blocked in ('Control_L', 'Caps_Lock', 'Return', 'Escape', 'Tab', 'KP_1', 'Left', 'Right'):
             self.assertFalse(app.root.bind_all(f'<KeyPress-{blocked}>'))
         self.assertTrue(app.root.bind_all('<KeyPress-BackSpace>'))
 
@@ -1946,3 +1950,215 @@ class DesktopConventionsAndReliabilityTests(unittest.TestCase):
         except tk.TclError:
             still_exists = False
         self.assertFalse(still_exists)
+
+
+class HoldToPeekComparisonTests(unittest.TestCase):
+    def setUp(self):
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        base = Path(workspace.name)
+        self.base = base
+        self.appdata = base / 'settings'
+        self.source = base / 'source'
+        self.dest_stage = base / '무대'
+        self.source.mkdir()
+        self.dest_stage.mkdir()
+
+        self.enterContext(patch.dict(os.environ, {'APPDATA': str(self.appdata)}))
+        self.errors = self.enterContext(patch('photo_sorter.messagebox.showerror'))
+        self.infos = self.enterContext(patch('photo_sorter.messagebox.showinfo'))
+        self.warnings = self.enterContext(patch('photo_sorter.messagebox.showwarning'))
+
+    @staticmethod
+    def close_root(root):
+        try:
+            exists = root.winfo_exists()
+        except tk.TclError:
+            exists = False
+        if not exists:
+            return
+        root.unbind('<Configure>')
+        for callback in root.tk.splitlist(root.tk.call('after', 'info')):
+            root.after_cancel(callback)
+        root.destroy()
+
+    def _new_app(self):
+        root = tk.Tk()
+        self.addCleanup(self.close_root, root)
+        root.geometry('1080x720+-2000+-2000')
+        root.update_idletasks()
+        return PhotoSorterApp(root)
+
+    def test_hold_left_and_right_peek_prev_and_next_without_mutating_files_or_index(self):
+        p1 = self.source / '01.jpg'
+        p2 = self.source / '02.jpg'
+        p3 = self.source / '03.jpg'
+        Image.new('RGB', (40, 20), 'red').save(p1, format='JPEG')
+        Image.new('RGB', (60, 30), 'green').save(p2, format='JPEG')
+        Image.new('RGB', (80, 40), 'blue').save(p3, format='JPEG')
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(self.dest_stage)}
+        app.load_photos()
+        app.toggle_sorting_mode()
+
+        # Left with empty move_history shows feedback without entering peek
+        app.handle_keypress(SimpleNamespace(keysym='Left', char='', keycode=37, state=0))
+        self.assertIsNone(app._peek_mode)
+        self.assertEqual(app.mode_badge.cget('text'), '분류 중')
+
+        # Move 01.jpg to slot 1 ([1] 무대); current becomes 02.jpg
+        app.move_photo(1)
+        app.root.update()
+        self.assertEqual(app.photo_list, ['02.jpg', '03.jpg'])
+        self.assertEqual(app.current_photo_index, 0)
+        self.assertEqual(app.current_photo_dimensions, (60, 30))
+
+        # Hold Left -> peeks 01.jpg in [1] 무대; auto-repeat & release hit cache with single decode total
+        with patch('photo_sorter.Image.open', wraps=Image.open) as mock_open:
+            app.handle_keypress(SimpleNamespace(keysym='Left', char='', keycode=37, state=0))
+            app.handle_keypress(SimpleNamespace(keysym='Left', char='', keycode=37, state=0))
+            self.assertEqual(app._peek_mode, 'prev')
+            self.assertEqual(app.mode_badge.cget('text'), '◀ 직전 비교')
+            self.assertIn('01.jpg', app.photo_meta_label.cget('text'))
+            self.assertIn('[1] 무대', app.photo_meta_label.cget('text'))
+            self.assertEqual(app.current_photo_index, 0)
+
+            # Pressing digit 1 while holding peek must NOT move 02.jpg
+            app.handle_keypress(SimpleNamespace(keysym='1', char='1', keycode=49, state=0))
+            self.assertTrue(p2.exists())
+            self.assertFalse((self.dest_stage / '02.jpg').exists())
+
+            # Release Left -> restores 02.jpg from cache and exits peek cleanly
+            app.handle_keyrelease(SimpleNamespace(keysym='Left', char='', keycode=37, state=0))
+            self.assertIsNone(app._peek_mode)
+            self.assertEqual(app.mode_badge.cget('text'), '분류 중')
+            self.assertEqual(app.current_photo_dimensions, (60, 30))
+            self.assertIn('02.jpg', app.photo_meta_label.cget('text'))
+            self.assertEqual(mock_open.call_count, 1)
+
+        # Hold Right -> peeks next queued photo (03.jpg) without moving or advancing index; release restores from cache
+        app.handle_keypress(SimpleNamespace(keysym='Right', char='', keycode=39, state=0))
+        self.assertEqual(app._peek_mode, 'next')
+        self.assertEqual(app.mode_badge.cget('text'), '▶ 다음 비교')
+        self.assertIn('03.jpg', app.photo_meta_label.cget('text'))
+        self.assertEqual(app.current_photo_index, 0)
+        self.assertTrue(p2.exists())
+        self.assertTrue(p3.exists())
+
+        with patch('photo_sorter.Image.open', wraps=Image.open) as mock_open2:
+            app.handle_keyrelease(SimpleNamespace(keysym='Right', char='', keycode=39, state=0))
+            self.assertIsNone(app._peek_mode)
+            self.assertEqual(app.current_photo_dimensions, (60, 30))
+            self.assertEqual(mock_open2.call_count, 0)
+
+        # FocusOut on root exits active peek cleanly
+        app.handle_keypress(SimpleNamespace(keysym='Right', char='', keycode=39, state=0))
+        self.assertEqual(app._peek_mode, 'next')
+        app._on_root_focus_out(SimpleNamespace(widget=app.root))
+        self.assertIsNone(app._peek_mode)
+        self.assertEqual(app.current_photo_dimensions, (60, 30))
+
+        # Move 02.jpg so only 03.jpg remains; Right reports no next photo cleanly
+        app.move_photo(1)
+        app.handle_keypress(SimpleNamespace(keysym='Right', char='', keycode=39, state=0))
+        self.assertIsNone(app._peek_mode)
+
+        # Undo restores 02.jpg; insert a corrupt file between 02.jpg and 03.jpg -> Right skips corrupt in peek
+        app.undo_move()
+        corrupt = self.source / '02_corrupt.jpg'
+        corrupt.write_bytes(b'broken')
+        app.load_photos()
+        self.assertEqual(app.photo_list, ['02.jpg', '02_corrupt.jpg', '03.jpg'])
+        app.handle_keypress(SimpleNamespace(keysym='Right', char='', keycode=39, state=0))
+        self.assertEqual(app._peek_mode, 'next')
+        self.assertIn('03.jpg', app.photo_meta_label.cget('text'))
+        self.assertEqual(app.current_photo_index, 0)
+        app.handle_keyrelease(SimpleNamespace(keysym='Right', char='', keycode=39, state=0))
+
+    def test_peek_sub_shortcuts_numpad_0_and_period_capture_persist_and_conflict(self):
+        p1 = self.source / '01.jpg'
+        p2 = self.source / '02.jpg'
+        p3 = self.source / '03.jpg'
+        Image.new('RGB', (40, 20), 'red').save(p1, format='JPEG')
+        Image.new('RGB', (60, 30), 'green').save(p2, format='JPEG')
+        Image.new('RGB', (80, 40), 'blue').save(p3, format='JPEG')
+
+        app = self._new_app()
+        app.set_shortcuts()
+        popup = next(w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel))
+        popup.geometry('560x440+-2000+-2000')
+        app.root.update()
+
+        # Reserved Left / Right arrows warn and cannot be overwritten as sub-shortcuts
+        app.wait_for_key(popup, 'peek_prev', app.shortcut_key_labels['peek_prev'])
+        self.assertEqual(app.capture_key(SimpleNamespace(keysym='Left', char='', keycode=37, widget=popup)), 'break')
+        self.assertEqual(app.capture_key(SimpleNamespace(keysym='Right', char='', keycode=39, widget=popup)), 'break')
+        self.assertEqual(self.warnings.call_count, 2)
+        self.assertIsNone(app.shortcuts['peek_prev'])
+
+        # Assign 'q' to undo_move first (binds bind_all('<KeyPress-q>')), then reassign 'q' to peek_prev -> must unbind!
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
+        app.capture_key(SimpleNamespace(keysym='q', char='q', keycode=81, widget=popup))
+        self.assertTrue(app.root.bind_all('<KeyPress-q>'))
+
+        app.wait_for_key(popup, 'peek_prev', app.shortcut_key_labels['peek_prev'])
+        app.capture_key(SimpleNamespace(keysym='q', char='q', keycode=81, widget=popup))
+        self.assertIsNone(app.shortcuts['undo_move'])
+        self.assertEqual(app.shortcuts['peek_prev'], 'q')
+        self.assertFalse(app.root.bind_all('<KeyPress-q>'))
+
+        # Assign Numpad 0 ('0', keycode=96) and Numpad '.' ('period', keycode=110) as peek sub-shortcuts
+        app.wait_for_key(popup, 'peek_prev', app.shortcut_key_labels['peek_prev'])
+        app.capture_key(SimpleNamespace(keysym='0', char='0', keycode=96, widget=popup))
+        app.wait_for_key(popup, 'peek_next', app.shortcut_key_labels['peek_next'])
+        app.capture_key(SimpleNamespace(keysym='period', char='.', keycode=110, widget=popup))
+        app._close_shortcuts_popup(popup)
+
+        self.assertEqual(app.shortcuts['peek_prev'], '0')
+        self.assertEqual(app.shortcuts['peek_next'], 'period')
+        self.assertFalse(app.root.bind_all('<KeyPress-0>'))
+        self.assertFalse(app.root.bind_all('<KeyPress-period>'))
+        self.close_root(app.root)
+
+        # Persistence across restart
+        restarted = self._new_app()
+        restarted.source_folder = str(self.source)
+        restarted.destination_folders = {1: str(self.dest_stage)}
+        restarted.load_photos()
+        self.assertEqual(restarted.shortcuts['peek_prev'], '0')
+        self.assertEqual(restarted.shortcuts['peek_next'], 'period')
+        self.assertFalse(restarted.root.bind_all('<KeyPress-0>'))
+        self.assertFalse(restarted.root.bind_all('<KeyPress-period>'))
+
+        restarted.move_photo(1)
+        restarted.toggle_sorting_mode()
+
+        # Hold & release Numpad 0 (including Korean IME keycode 96) and Numpad '.' (keycode 110)
+        restarted.handle_keypress(SimpleNamespace(keysym='KP_0', char='0', keycode=96, state=0))
+        self.assertEqual(restarted._peek_mode, 'prev')
+        self.assertIn('01.jpg', restarted.photo_meta_label.cget('text'))
+        restarted.handle_keyrelease(SimpleNamespace(keysym='??', char='', keycode=96, state=0))
+        self.assertIsNone(restarted._peek_mode)
+        self.assertEqual(restarted.current_photo_dimensions, (60, 30))
+
+        restarted.handle_keypress(SimpleNamespace(keysym='??', char='.', keycode=110, state=0))
+        self.assertEqual(restarted._peek_mode, 'next')
+        self.assertIn('03.jpg', restarted.photo_meta_label.cget('text'))
+        restarted.handle_keyrelease(SimpleNamespace(keysym='KP_Decimal', char='.', keycode=110, state=0))
+        self.assertIsNone(restarted._peek_mode)
+        self.assertEqual(restarted.current_photo_dimensions, (60, 30))
+
+        # NumLock-off Insert/Delete sub-shortcuts work too
+        restarted.shortcuts['peek_prev'] = 'Insert'
+        restarted.shortcuts['peek_next'] = 'Delete'
+        restarted.handle_keypress(SimpleNamespace(keysym='KP_Insert', char='', keycode=45, state=0))
+        self.assertEqual(restarted._peek_mode, 'prev')
+        restarted.handle_keyrelease(SimpleNamespace(keysym='Insert', char='', keycode=45, state=0))
+        self.assertIsNone(restarted._peek_mode)
+
+        restarted.handle_keypress(SimpleNamespace(keysym='Delete', char='', keycode=46, state=0))
+        self.assertEqual(restarted._peek_mode, 'next')
+        restarted.handle_keyrelease(SimpleNamespace(keysym='KP_Delete', char='', keycode=46, state=0))
+        self.assertIsNone(restarted._peek_mode)

@@ -205,6 +205,28 @@ class PhotoSorterApp:
     RESERVED_CLASSIFICATION_KEYS = frozenset(
         {str(n) for n in range(1, 10)} | {f'KP_{n}' for n in range(1, 10)}
     )
+    RESERVED_PEEK_DEFAULT_KEYS = frozenset({'Left', 'Right'})
+    HOLD_ACTION_KEYS = frozenset({'peek_prev', 'peek_next'})
+    PEEK_KEYSYM_ALIASES = {
+        '0': frozenset({'0', 'KP_0'}),
+        'KP_0': frozenset({'0', 'KP_0'}),
+        'period': frozenset({'period', 'KP_Decimal'}),
+        'KP_Decimal': frozenset({'period', 'KP_Decimal'}),
+        'Insert': frozenset({'Insert', 'KP_Insert'}),
+        'KP_Insert': frozenset({'Insert', 'KP_Insert'}),
+        'Delete': frozenset({'Delete', 'KP_Delete'}),
+        'KP_Delete': frozenset({'Delete', 'KP_Delete'}),
+    }
+    PEEK_KEYCODE_ALIASES = {
+        '0': 96,
+        'KP_0': 96,
+        'period': 110,
+        'KP_Decimal': 110,
+        'Insert': 45,
+        'KP_Insert': 45,
+        'Delete': 46,
+        'KP_Delete': 46,
+    }
     IME_TOGGLE_KEYSYMS = frozenset({
         'Hangul', 'Hangul_Hanja', 'Kanji', 'Henkan', 'Muhenkan',
         'Mode_switch', 'Kana_Shift', 'Eisu_toggle',
@@ -263,6 +285,10 @@ class PhotoSorterApp:
         'badge_idle_fg': '#B4B4C0',
         'badge_active_bg': '#451418',
         'badge_active_fg': '#FCA5A5',
+        'badge_peek_prev_bg': '#3D2B10',
+        'badge_peek_prev_fg': '#FCD34D',
+        'badge_peek_next_bg': '#10323A',
+        'badge_peek_next_fg': '#67E8F9',
         'status_ok': '#4ADE80',
         'status_info': '#93C5FD',
         'status_err': '#FCA5A5',
@@ -281,7 +307,7 @@ class PhotoSorterApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("사진 분류 프로그램 1.54")
+        self.root.title("사진 분류 프로그램 1.55")
         screen_w = max(640, self.root.winfo_screenwidth())
         screen_h = max(480, self.root.winfo_screenheight())
         init_w = min(1080, max(640, screen_w - 80))
@@ -314,6 +340,12 @@ class PhotoSorterApp:
         self.resize_job = None  # resize_job 초기화
 
         self.move_history = []  # 이동 기록을 저장할 스택
+        self._peek_mode = None
+        self._peek_trigger_key = None
+        self._peek_trigger_keycode = None
+        self._peek_info = None
+        self._pre_peek_feedback = None
+        self._render_cache = {}
 
         # 단축키 관련 변수 초기화
         self.shortcuts = {
@@ -323,7 +355,9 @@ class PhotoSorterApp:
             'resort_folder': None,
             'set_shortcuts': None,
             'toggle_sorting_mode': None,
-            'undo_move': None  # 실행 취소 단축키 추가
+            'undo_move': None,  # 실행 취소 단축키 추가
+            'peek_prev': None,
+            'peek_next': None,
         }
         self.function_map = {
             'select_source_folder': self.select_source_folder,
@@ -332,7 +366,9 @@ class PhotoSorterApp:
             'resort_folder': self.open_resort_picker,
             'set_shortcuts': self.set_shortcuts,
             'toggle_sorting_mode': self.toggle_sorting_mode,
-            'undo_move': self.undo_move  # 실행 취소 함수 매핑
+            'undo_move': self.undo_move,  # 실행 취소 함수 매핑
+            'peek_prev': lambda: None,
+            'peek_next': lambda: None,
         }
         self.shortcut_key_labels = {}  # 단축키 레이블 저장
         self._bound_shortcuts = {}
@@ -643,6 +679,8 @@ class PhotoSorterApp:
                     continue
                 if key_sym in key_owner:
                     previous_owner = key_owner[key_sym]
+                    if previous_owner not in self.HOLD_ACTION_KEYS and func_name in self.HOLD_ACTION_KEYS:
+                        self._unbind_shortcut(key_sym)
                     merged_shortcuts[previous_owner] = None
                     self._bound_shortcuts.pop(previous_owner, None)
                 key_owner[key_sym] = func_name
@@ -690,6 +728,14 @@ class PhotoSorterApp:
             or keycode in self.IGNORED_MODIFIER_KEYCODES
         )
 
+    @classmethod
+    def _is_reserved_peek_default_key(cls, key_sym):
+        return key_sym in cls.RESERVED_PEEK_DEFAULT_KEYS
+
+    def _validate_keysym_with_tk(self, key_sym):
+        self.root.bind_class('__PhotoSorterKeyProbe__', f'<KeyPress-{key_sym}>', 'break')
+        self.root.unbind_class('__PhotoSorterKeyProbe__', f'<KeyPress-{key_sym}>')
+
     def _resolve_ime_fallback_keysym(self, event):
         if getattr(event, 'keysym', '') not in ('', '??'):
             return None
@@ -699,7 +745,20 @@ class PhotoSorterApp:
                 return chr(keycode).lower()
             if 48 <= keycode <= 57:
                 return chr(keycode)
+            keycode_map = {
+                37: 'Left',
+                39: 'Right',
+                45: 'Insert',
+                46: 'Delete',
+                96: '0',
+                110: 'period',
+                190: 'period',
+            }
+            if keycode in keycode_map:
+                return keycode_map[keycode]
         char = getattr(event, 'char', '')
+        if char == '.':
+            return 'period'
         if char in self.KOREAN_2BEOLSIK_TO_KEYSYM:
             return self.KOREAN_2BEOLSIK_TO_KEYSYM[char]
         return None
@@ -713,8 +772,12 @@ class PhotoSorterApp:
             or key_sym in self.IGNORED_MODIFIER_KEYSYMS
             or key_sym in self.NON_BINDABLE_SYSTEM_KEYSYMS
             or self._is_reserved_classification_key(key_sym)
+            or self._is_reserved_peek_default_key(key_sym)
         ):
             raise tk.TclError(f"Unsupported shortcut keysym: {key_sym!r}")
+        if func_name in self.HOLD_ACTION_KEYS:
+            self._validate_keysym_with_tk(key_sym)
+            return
         self.root.bind_all(
             f'<KeyPress-{key_sym}>',
             lambda e, fn=func_name: self.execute_shortcut(e, fn),
@@ -1206,6 +1269,8 @@ class PhotoSorterApp:
         self._relayout_dest_bar()
 
         self.root.bind("<KeyPress>", self.handle_keypress)
+        self.root.bind("<KeyRelease>", self.handle_keyrelease)
+        self.root.bind("<FocusOut>", self._on_root_focus_out)
         self.root.bind("<Configure>", self.on_resize)  # 창 크기 변경 이벤트 바인딩
 
     def _get_slot_tooltip_text(self, folder_number):
@@ -1348,6 +1413,9 @@ class PhotoSorterApp:
         self._refresh_feedback_label()
 
     def _update_photo_meta(self):
+        if getattr(self, '_peek_mode', None) is not None and self._peek_info is not None:
+            self._update_peek_meta()
+            return
         if self.photo_list and 0 <= self.current_photo_index < len(self.photo_list):
             filename = self.photo_list[self.current_photo_index]
             idx_part = f"{self.current_photo_index + 1} / {len(self.photo_list)}  ·  "
@@ -1415,6 +1483,9 @@ class PhotoSorterApp:
             slot['name'].config(text=display_name, bg=base_bg, fg=name_fg)
 
     def on_destination_slot_click(self, folder_number):
+        if self._peek_mode is not None:
+            self._set_feedback("비교 미리보기 키를 뗀 뒤 분류하세요", 'info')
+            return
         if folder_number not in self.destination_folders:
             self.select_destination_folder_slot(folder_number)
             return
@@ -1526,6 +1597,8 @@ class PhotoSorterApp:
             options['initialdir'] = initialdir
         folder = filedialog.askdirectory(**options)
         if folder:
+            self._end_peek(restore_display=False)
+            self._render_cache.clear()
             if self.is_sorting_mode:
                 self.is_sorting_mode = False
                 self.update_sort_button()
@@ -1559,6 +1632,7 @@ class PhotoSorterApp:
             return 0.0
 
     def load_photos(self, notify_empty=True, preserve_filename=None):
+        self._end_peek(restore_display=False)
         # 원본 폴더에서 이미지 파일 리스트 로드
         try:
             entries = os.listdir(self.source_folder)
@@ -1658,66 +1732,297 @@ class PhotoSorterApp:
                     continue
         return None
 
+    def _get_stage_dimensions(self):
+        self.root.update_idletasks()
+        frame_width = self.image_frame.winfo_width()
+        frame_height = self.image_frame.winfo_height()
+        if frame_width < 10 or frame_height < 10:
+            return 800, 600
+        return frame_width, frame_height
+
+    def _load_and_render_photo(self, photo_path, frame_width, frame_height):
+        stat_res = os.stat(photo_path)
+        cache_key = (
+            os.path.normcase(os.path.abspath(photo_path)),
+            frame_width,
+            frame_height,
+            stat_res.st_mtime_ns,
+            stat_res.st_size,
+        )
+        cached = self._render_cache.pop(cache_key, None)
+        if cached is not None:
+            self._render_cache[cache_key] = cached
+            return cached
+
+        with Image.open(photo_path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            converted = None
+            try:
+                if img.width <= 0 or img.height <= 0:
+                    raise ValueError("Invalid image dimensions")
+                oriented_size = (img.width, img.height)
+                render_img = img
+                if img.mode not in ('RGB', 'RGBA', 'L'):
+                    has_alpha = 'A' in img.mode or (
+                        img.mode == 'P' and 'transparency' in img.info
+                    )
+                    target_mode = 'RGBA' if has_alpha else 'RGB'
+                    converted = img.convert(target_mode)
+                    render_img = converted
+
+                img_ratio = render_img.width / render_img.height
+                frame_ratio = frame_width / frame_height
+                if img_ratio > frame_ratio:
+                    new_width = frame_width
+                    new_height = frame_width / img_ratio
+                else:
+                    new_height = frame_height
+                    new_width = frame_height * img_ratio
+
+                resized = render_img.resize(
+                    (max(1, int(new_width)), max(1, int(new_height))),
+                    Image.LANCZOS,
+                )
+                try:
+                    rendered = ImageTk.PhotoImage(resized, master=self.root)
+                finally:
+                    resized.close()
+            finally:
+                if converted is not None:
+                    converted.close()
+                if img is not raw_img:
+                    img.close()
+
+        result = (rendered, oriented_size)
+        self._render_cache[cache_key] = result
+        while len(self._render_cache) > 4:
+            oldest_key = next(iter(self._render_cache))
+            self._render_cache.pop(oldest_key, None)
+        return result
+
+    def _sync_mode_badge(self):
+        if not hasattr(self, 'mode_badge') or not self.mode_badge.winfo_exists():
+            return
+        if self._peek_mode == 'prev':
+            self.mode_badge.config(
+                text="◀ 직전 비교",
+                bg=self.THEME['badge_peek_prev_bg'],
+                fg=self.THEME['badge_peek_prev_fg'],
+            )
+        elif self._peek_mode == 'next':
+            self.mode_badge.config(
+                text="▶ 다음 비교",
+                bg=self.THEME['badge_peek_next_bg'],
+                fg=self.THEME['badge_peek_next_fg'],
+            )
+        elif self.is_sorting_mode:
+            self.mode_badge.config(
+                text="분류 중",
+                bg=self.THEME['badge_active_bg'],
+                fg=self.THEME['badge_active_fg'],
+            )
+        else:
+            self.mode_badge.config(
+                text="대기",
+                bg=self.THEME['badge_idle_bg'],
+                fg=self.THEME['badge_idle_fg'],
+            )
+
+    def _format_peek_folder_label(self, folder_path):
+        folder_name = os.path.basename(os.path.normpath(folder_path)) or folder_path
+        for slot_num in sorted(self.destination_folders):
+            if self._is_same_path(self.destination_folders[slot_num], folder_path):
+                return f"[{slot_num}] {folder_name}"
+        return folder_name
+
+    def _update_peek_meta(self):
+        info = self._peek_info
+        if not info or not hasattr(self, 'photo_meta_label') or not self.photo_meta_label.winfo_exists():
+            return
+        filename = info['name']
+        dims = info.get('dimensions')
+        dim_part = f"  ·  {dims[0]}×{dims[1]}" if dims else ""
+        if info['mode'] == 'prev':
+            prefix = f"[직전 · {info['folder_label']}]  ·  "
+        else:
+            prefix = f"[다음 · {info['index'] + 1} / {len(self.photo_list)}]  ·  "
+        full_text = f"{prefix}{filename}{dim_part}"
+        self._full_photo_meta_text = full_text
+        inner_w = self._get_container_width(getattr(self, 'meta_inner', None), fallback_pad=28)
+        photo_budget = max(220, int(inner_w * 0.45))
+        if self._measure_text(full_text, 'meta') <= photo_budget:
+            shown_text = full_text
+        else:
+            name_budget = max(60, photo_budget - self._measure_text(f"{prefix}{dim_part}", 'meta'))
+            shown_text = f"{prefix}{self._fit_text_px(filename, name_budget, 'meta')}{dim_part}"
+        fg_key = 'badge_peek_prev_fg' if info['mode'] == 'prev' else 'badge_peek_next_fg'
+        self.photo_meta_label.config(text=shown_text, fg=self.THEME[fg_key])
+        self._refresh_info_label()
+
+    def _render_active_peek(self):
+        if self._peek_mode is None or self._peek_info is None:
+            return
+        peek_path = self._peek_info['path']
+        if not os.path.isfile(peek_path):
+            self._end_peek(restore_display=True)
+            return
+        try:
+            frame_w, frame_height = self._get_stage_dimensions()
+            rendered_img, oriented_size = self._load_and_render_photo(peek_path, frame_w, frame_height)
+        except Exception:
+            self._end_peek(restore_display=True)
+            return
+        self.photo_image = rendered_img
+        self.current_photo_dimensions = oriented_size
+        self._peek_info['dimensions'] = oriented_size
+        self.image_label.config(image=self.photo_image, text='')
+        self._sync_mode_badge()
+        self._update_peek_meta()
+
+    def _start_peek(self, mode, trigger_key, keycode=None):
+        if self._peek_mode == mode:
+            return
+
+        frame_w, frame_height = self._get_stage_dimensions()
+        if mode == 'prev':
+            if not self.move_history:
+                self._set_feedback("비교할 직전 분류 사진이 없습니다", 'info')
+                return
+            _, dest_path, photo_name = self.move_history[-1]
+            if not os.path.isfile(dest_path):
+                self._set_feedback("직전 분류 사진 파일을 찾을 수 없습니다", 'err')
+                return
+            try:
+                rendered_img, oriented_size = self._load_and_render_photo(dest_path, frame_w, frame_height)
+            except Exception:
+                self._set_feedback("직전 분류 사진을 불러올 수 없습니다", 'err')
+                return
+            peek_info = {
+                'mode': 'prev',
+                'path': dest_path,
+                'name': photo_name,
+                'dimensions': oriented_size,
+                'folder_label': self._format_peek_folder_label(os.path.dirname(dest_path)),
+            }
+            hint_msg = "직전 분류 사진 비교 중 · 키를 떼면 현재 사진으로 돌아옵니다"
+        else:
+            if not self.source_folder or not self.photo_list or self.current_photo_index + 1 >= len(self.photo_list):
+                self._set_feedback("비교할 다음 사진이 없습니다", 'info')
+                return
+            rendered_img = None
+            oriented_size = None
+            peek_info = None
+            for idx in range(self.current_photo_index + 1, len(self.photo_list)):
+                next_name = self.photo_list[idx]
+                next_path = os.path.join(self.source_folder, next_name)
+                try:
+                    rendered_img, oriented_size = self._load_and_render_photo(next_path, frame_w, frame_height)
+                    peek_info = {
+                        'mode': 'next',
+                        'path': next_path,
+                        'name': next_name,
+                        'dimensions': oriented_size,
+                        'index': idx,
+                    }
+                    break
+                except Exception:
+                    continue
+            if peek_info is None:
+                self._set_feedback("비교할 다음 사진이 없습니다", 'info')
+                return
+            hint_msg = "다음 예정 사진 비교 중 · 키를 떼면 현재 사진으로 돌아옵니다"
+
+        if self._peek_mode is None:
+            self._pre_peek_feedback = self.last_feedback
+        self._peek_mode = mode
+        self._peek_trigger_key = trigger_key
+        self._peek_trigger_keycode = keycode
+        self._peek_info = peek_info
+        self.photo_image = rendered_img
+        self.current_photo_dimensions = oriented_size
+        self.image_label.config(image=self.photo_image, text='')
+        self._sync_mode_badge()
+        self._update_peek_meta()
+        self._set_feedback(hint_msg, 'info')
+
+    def _end_peek(self, restore_display=True):
+        if self._peek_mode is None:
+            return
+        self._peek_mode = None
+        self._peek_trigger_key = None
+        self._peek_trigger_keycode = None
+        self._peek_info = None
+        prev_feedback = self._pre_peek_feedback
+        self._pre_peek_feedback = None
+        if prev_feedback is not None:
+            self.last_feedback = prev_feedback
+        self._sync_mode_badge()
+        if restore_display:
+            self.display_photo()
+            self._refresh_feedback_label()
+
+    def _matches_configured_peek_key(self, configured_key, effective_keysym, keycode, char):
+        if not configured_key:
+            return False
+        aliases = self.PEEK_KEYSYM_ALIASES.get(configured_key)
+        if aliases is not None:
+            if effective_keysym in aliases:
+                return True
+            alias_keycode = self.PEEK_KEYCODE_ALIASES.get(configured_key)
+            if alias_keycode is not None and keycode == alias_keycode:
+                return True
+            if configured_key in ('period', 'KP_Decimal') and char == '.':
+                return True
+            return False
+        if len(configured_key) == 1 and configured_key.isalpha():
+            return isinstance(effective_keysym, str) and effective_keysym.lower() == configured_key.lower()
+        return effective_keysym == configured_key
+
+    def _resolve_peek_action_from_event(self, event):
+        key_sym = getattr(event, 'keysym', '')
+        fallback = self._resolve_ime_fallback_keysym(event)
+        effective = fallback or key_sym
+        keycode = getattr(event, 'keycode', None)
+        char = getattr(event, 'char', '')
+        if effective == 'Left' or keycode == 37:
+            return ('prev', 'Left')
+        if effective == 'Right' or keycode == 39:
+            return ('next', 'Right')
+        if self._matches_configured_peek_key(self.shortcuts.get('peek_prev'), effective, keycode, char):
+            return ('prev', self.shortcuts['peek_prev'])
+        if self._matches_configured_peek_key(self.shortcuts.get('peek_next'), effective, keycode, char):
+            return ('next', self.shortcuts['peek_next'])
+        return None
+
+    def handle_keyrelease(self, event):
+        if self._peek_mode is None:
+            return
+        peek_match = self._resolve_peek_action_from_event(event)
+        if (
+            (peek_match is not None and peek_match[0] == self._peek_mode)
+            or (self._peek_trigger_keycode is not None and getattr(event, 'keycode', None) == self._peek_trigger_keycode)
+        ):
+            self._end_peek(restore_display=True)
+            return "break"
+
+    def _on_root_focus_out(self, event):
+        if event.widget is self.root and self._peek_mode is not None:
+            self._end_peek(restore_display=True)
+
+    def _redraw_after_resize(self):
+        self.resize_job = None
+        if self._peek_mode is not None:
+            self._render_active_peek()
+        else:
+            self.display_photo()
+
     def display_photo(self):
+        self._sync_mode_badge()
         while self.photo_list and 0 <= self.current_photo_index < len(self.photo_list):
             photo_path = os.path.join(self.source_folder, self.photo_list[self.current_photo_index])
             try:
-                with Image.open(photo_path) as raw_img:
-                    img = ImageOps.exif_transpose(raw_img)
-                    converted = None
-                    try:
-                        if img.width <= 0 or img.height <= 0:
-                            raise ValueError("Invalid image dimensions")
-                        oriented_size = (img.width, img.height)
-                        render_img = img
-                        if img.mode not in ('RGB', 'RGBA', 'L'):
-                            has_alpha = 'A' in img.mode or (
-                                img.mode == 'P' and 'transparency' in img.info
-                            )
-                            target_mode = 'RGBA' if has_alpha else 'RGB'
-                            converted = img.convert(target_mode)
-                            render_img = converted
-
-                        # 창 크기에 따라 이미지 크기 조정
-                        self.root.update_idletasks()  # 최신 윈도우 크기 정보를 가져오기 위해 업데이트
-
-                        # 이미지 표시 영역의 크기 가져오기
-                        frame_width = self.image_frame.winfo_width()
-                        frame_height = self.image_frame.winfo_height()
-
-                        # 윈도우 크기가 아직 설정되지 않은 경우 기본값 사용
-                        if frame_width < 10 or frame_height < 10:
-                            frame_width = 800
-                            frame_height = 600
-
-                        # 이미지의 가로세로 비율 계산
-                        img_ratio = render_img.width / render_img.height
-                        frame_ratio = frame_width / frame_height
-
-                        if img_ratio > frame_ratio:
-                            # 이미지가 프레임보다 더 넓은 경우
-                            new_width = frame_width
-                            new_height = frame_width / img_ratio
-                        else:
-                            # 이미지가 프레임보다 더 높은 경우
-                            new_height = frame_height
-                            new_width = frame_height * img_ratio
-
-                        # 이미지 크기 조정
-                        resized = render_img.resize(
-                            (max(1, int(new_width)), max(1, int(new_height))),
-                            Image.LANCZOS,
-                        )
-                        try:
-                            self.photo_image = ImageTk.PhotoImage(resized, master=self.root)
-                        finally:
-                            resized.close()
-                    finally:
-                        if converted is not None:
-                            converted.close()
-                        if img is not raw_img:
-                            img.close()
-
+                frame_width, frame_height = self._get_stage_dimensions()
+                self.photo_image, oriented_size = self._load_and_render_photo(photo_path, frame_width, frame_height)
                 self.current_photo_dimensions = oriented_size
                 self.image_label.config(image=self.photo_image, text='')
                 self._update_photo_meta()
@@ -1749,8 +2054,8 @@ class PhotoSorterApp:
         # 이전에 예약된 작업이 있으면 취소
         if self.resize_job is not None:
             self.root.after_cancel(self.resize_job)
-        # 200밀리초 후에 display_photo 호출
-        self.resize_job = self.root.after(200, self.display_photo)
+        # 200밀리초 후에 화면 갱신 호출
+        self.resize_job = self.root.after(200, self._redraw_after_resize)
 
     def select_all_destination_folders(self, folder_labels=None, parent=None):
         if folder_labels is None and self._dest_popup is not None and self._dest_popup.winfo_exists():
@@ -3169,6 +3474,8 @@ class PhotoSorterApp:
         popup.focus_set()
 
     def _perform_resort_transition(self, target_folder, mode):
+        self._end_peek(restore_display=False)
+        self._render_cache.clear()
         self._previous_workspace_state = {
             'source_folder': self.source_folder,
             'destination_folders': dict(self.destination_folders),
@@ -3215,6 +3522,8 @@ class PhotoSorterApp:
             messagebox.showwarning("복귀 불가", "직전 원본 폴더를 찾을 수 없습니다.", parent=self.root)
             return False
 
+        self._end_peek(restore_display=False)
+        self._render_cache.clear()
         self._previous_workspace_state = {
             'source_folder': self.source_folder,
             'destination_folders': dict(self.destination_folders),
@@ -3296,27 +3605,18 @@ class PhotoSorterApp:
                 text=self._format_button_with_shortcut("분류 중지", 'toggle_sorting_mode')
             )
             self._apply_button_variant(self.sort_button, 'danger')
-            if hasattr(self, 'mode_badge') and self.mode_badge.winfo_exists():
-                self.mode_badge.config(
-                    text="분류 중",
-                    bg=self.THEME['badge_active_bg'],
-                    fg=self.THEME['badge_active_fg'],
-                )
         else:
             self.sort_button.config(
                 text=self._format_button_with_shortcut("분류 시작", 'toggle_sorting_mode')
             )
             self._apply_button_variant(self.sort_button, 'primary')
-            if hasattr(self, 'mode_badge') and self.mode_badge.winfo_exists():
-                self.mode_badge.config(
-                    text="대기",
-                    bg=self.THEME['badge_idle_bg'],
-                    fg=self.THEME['badge_idle_fg'],
-                )
+        self._sync_mode_badge()
         self.update_destination_bar()
 
     def handle_keypress(self, event):
         if self._has_active_modal():
+            if self._peek_mode is not None:
+                self._end_peek(restore_display=True)
             return "break"
 
         key_sym = getattr(event, 'keysym', '')
@@ -3330,6 +3630,7 @@ class PhotoSorterApp:
                 or getattr(event, 'keycode', None) == 90
                 or fallback_key == 'z'
             ):
+                self._end_peek(restore_display=False)
                 self.undo_move()
                 return "break"
             return None
@@ -3337,18 +3638,31 @@ class PhotoSorterApp:
         if has_alt:
             return None
 
-        if key_sym == 'Escape' and self.is_sorting_mode:
-            self.is_sorting_mode = False
-            self.update_sort_button()
-            self._set_feedback("분류 대기 상태로 전환했습니다 (Esc)", 'secondary')
-            return "break"
+        if key_sym == 'Escape':
+            if self._peek_mode is not None:
+                self._end_peek(restore_display=True)
+                return "break"
+            if self.is_sorting_mode:
+                self.is_sorting_mode = False
+                self.update_sort_button()
+                self._set_feedback("분류 대기 상태로 전환했습니다 (Esc)", 'secondary')
+                return "break"
 
         if key_sym == 'F5' and 'F5' not in self.shortcuts.values():
+            self._end_peek(restore_display=False)
             self.refresh_current_folder()
+            return "break"
+
+        peek_match = self._resolve_peek_action_from_event(event)
+        if peek_match is not None:
+            self._start_peek(peek_match[0], peek_match[1], keycode=getattr(event, 'keycode', None))
             return "break"
 
         digit = self._resolve_digit_from_event(event)
         if self.is_sorting_mode and digit in ('1', '2', '3', '4', '5', '6', '7', '8', '9'):
+            if self._peek_mode is not None:
+                self._set_feedback("비교 미리보기 키를 뗀 뒤 분류하세요", 'info')
+                return "break"
             folder_number = int(digit)
             if folder_number in self.destination_folders:
                 self.move_photo(folder_number)
@@ -3362,6 +3676,7 @@ class PhotoSorterApp:
                     return "break"
 
     def move_photo(self, folder_number):
+        self._end_peek(restore_display=False)
         if self.current_photo_index >= len(self.photo_list):
             self.is_sorting_mode = False
             self.update_sort_button()
@@ -3415,6 +3730,7 @@ class PhotoSorterApp:
             messagebox.showinfo("완료", "모든 사진이 분류되었습니다.", parent=self.root)
 
     def undo_move(self):
+        self._end_peek(restore_display=False)
         if not self.move_history:
             self._set_feedback("실행 취소할 이동 기록이 없습니다", 'info')
             messagebox.showinfo("실행 취소 불가", "실행 취소할 작업이 없습니다.", parent=self.root)
@@ -3451,7 +3767,9 @@ class PhotoSorterApp:
         self._set_feedback(f"실행 취소됨: {photo_name} 복원", 'info')
 
     def on_closing(self):
-        # 대기 중인 타이머·툴팁을 정리한 뒤 설정을 저장하고 창 종료
+        # 대기 중인 타이머·비교 상태·툴팁을 정리한 뒤 설정을 저장하고 창 종료
+        self._end_peek(restore_display=False)
+        self._render_cache.clear()
         for attr in ('resize_job', '_layout_job', '_dest_popup_resize_job'):
             job_id = getattr(self, attr, None)
             if job_id is not None:
@@ -3496,7 +3814,9 @@ class PhotoSorterApp:
             ('분류 폴더 재분류', 'resort_folder'),
             ('단축키 설정', 'set_shortcuts'),
             ('분류 시작', 'toggle_sorting_mode'),
-            ('실행 취소', 'undo_move')  # 실행 취소 추가
+            ('실행 취소', 'undo_move'),  # 실행 취소 추가
+            ('직전 사진 비교 보조 (기본 ←)', 'peek_prev'),
+            ('다음 사진 비교 보조 (기본 →)', 'peek_next'),
         ]
 
         self._shortcut_popup = popup
@@ -3505,7 +3825,7 @@ class PhotoSorterApp:
 
         tk.Label(
             popup,
-            text="원하는 기능의 단축키를 지정하거나 해제하세요 (1~9는 분류 전용)",
+            text="원하는 기능의 단축키를 지정하거나 해제하세요 (1~9 분류 전용 · ←/→ 비교 기본)",
             bg=self.THEME['bg_chrome'],
             fg=self.THEME['text_secondary'],
             font=self.FONTS['ui'],
@@ -3563,11 +3883,11 @@ class PhotoSorterApp:
             pady=4,
         )
         close_button.grid(row=len(functions) + 2, column=2, columnspan=2, sticky='e', padx=14, pady=(12, 12))
-        self._fit_popup_geometry(popup, min_w=500, min_h=360, pref_w=520)
+        self._fit_popup_geometry(popup, min_w=540, min_h=440, pref_w=560)
 
     def clear_shortcut(self, func_name, key_label):
         prev_key = self.shortcuts.get(func_name)
-        if prev_key:
+        if prev_key and func_name not in self.HOLD_ACTION_KEYS:
             self._unbind_shortcut(prev_key)
         self.shortcuts[func_name] = None
         self._bound_shortcuts.pop(func_name, None)
@@ -3641,6 +3961,15 @@ class PhotoSorterApp:
                 )
                 return "break"
 
+            # ← / → 방향키는 비교 미리보기 기본 키로 예약되어 있음
+            if self._is_reserved_peek_default_key(key_sym):
+                messagebox.showwarning(
+                    "단축키 설정 불가",
+                    "← / → 방향키는 직전·다음 사진 비교 기본 키입니다. 다른 키(예: 넘패드 0/Ins, ./Del)를 눌러주세요.",
+                    parent=popup,
+                )
+                return "break"
+
             # 잠금·제어·시스템 키는 다른 프로그램과 동일하게 단축키로 사용할 수 없음
             if key_sym in self.NON_BINDABLE_SYSTEM_KEYSYMS:
                 messagebox.showwarning(
@@ -3664,6 +3993,8 @@ class PhotoSorterApp:
             # 이전에 동일한 키가 다른 기능에 할당되어 있는지 확인
             for fn, key in list(self.shortcuts.items()):
                 if key == key_sym and fn != func_name:
+                    if fn not in self.HOLD_ACTION_KEYS and func_name in self.HOLD_ACTION_KEYS:
+                        self._unbind_shortcut(key)
                     self.shortcuts[fn] = None
                     self._bound_shortcuts.pop(fn, None)
                     # 다른 기능의 키 레이블 업데이트
@@ -3671,9 +4002,9 @@ class PhotoSorterApp:
                     if key_label_to_update and key_label_to_update.winfo_exists():
                         key_label_to_update.config(text="현재 단축키: 없음", fg=self.THEME['text_muted'])
 
-            # 현재 기능에 할당된 이전 키의 바인딩 제거 (같은 키 재할당 시에는 유지)
+            # 현재 기능에 할당된 이전 키의 바인딩 제거 (같은 키 재할당 및 홀드 액션 제외)
             prev_key = self.shortcuts.get(func_name)
-            if prev_key and prev_key != key_sym:
+            if prev_key and prev_key != key_sym and func_name not in self.HOLD_ACTION_KEYS:
                 self._unbind_shortcut(prev_key)
 
             # 단축키 딕셔너리 업데이트 및 즉시 저장
