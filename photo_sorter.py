@@ -124,7 +124,7 @@ class PhotoSorterApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("사진 분류 프로그램 1.5")
+        self.root.title("사진 분류 프로그램 1.51")
         self.root.geometry("1080x720")  # 창 크기 조정
         self.root.configure(bg=self.THEME['bg_chrome'])
 
@@ -161,6 +161,9 @@ class PhotoSorterApp:
         self._bound_shortcuts = {}
         self.waiting_for_key = None
         self._shortcut_popup = None
+        self._dest_popup = None
+        self._dest_folder_labels = None
+        self._dest_batch_button = None
         self.prompt_label = None
         self.dest_slot_widgets = {}
         self.last_feedback = (
@@ -488,8 +491,6 @@ class PhotoSorterApp:
         self.source_folder_button.pack(side=tk.LEFT, padx=(0, 6))
         self.specific_dest_button = self._make_button(self.button_frame, "분류 폴더", self.select_specific_destination_folders)
         self.specific_dest_button.pack(side=tk.LEFT, padx=(0, 6))
-        self.all_dest_button = self._make_button(self.button_frame, "일괄 선택", self.select_all_destination_folders)
-        self.all_dest_button.pack(side=tk.LEFT, padx=(0, 6))
         self.shortcuts_button = self._make_button(self.button_frame, "단축키", self.set_shortcuts)
         self.shortcuts_button.pack(side=tk.LEFT, padx=(0, 10))
 
@@ -535,7 +536,6 @@ class PhotoSorterApp:
         self.shortcut_action_buttons = {
             'select_source_folder': (self.source_folder_button, "원본 폴더"),
             'select_specific_destination_folders': (self.specific_dest_button, "분류 폴더"),
-            'select_all_destination_folders': (self.all_dest_button, "일괄 선택"),
             'set_shortcuts': (self.shortcuts_button, "단축키"),
             'undo_move': (self.undo_button, "실행 취소"),
         }
@@ -712,6 +712,10 @@ class PhotoSorterApp:
         for func_name, (button, base_text) in getattr(self, 'shortcut_action_buttons', {}).items():
             if button is not None and button.winfo_exists():
                 button.config(text=self._format_button_with_shortcut(base_text, func_name))
+        if getattr(self, '_dest_batch_button', None) is not None and self._dest_batch_button.winfo_exists():
+            self._dest_batch_button.config(
+                text=self._format_button_with_shortcut("순서대로 일괄 선택", 'select_all_destination_folders')
+            )
         if hasattr(self, 'sort_button') and self.sort_button.winfo_exists():
             sort_base = "분류 중지" if self.is_sorting_mode else "분류 시작"
             self.sort_button.config(text=self._format_button_with_shortcut(sort_base, 'toggle_sorting_mode'))
@@ -786,8 +790,24 @@ class PhotoSorterApp:
             return
         self._set_feedback(f"먼저 [분류 시작]을 누른 뒤 {folder_number}번 키나 폴더 카드를 사용하세요", 'info')
 
+    def _get_destination_initialdir(self, preferred_dir=None):
+        if preferred_dir and os.path.isdir(preferred_dir):
+            return preferred_dir
+        if self.source_folder and os.path.isdir(self.source_folder):
+            return self.source_folder
+        return None
+
+    def _ask_destination_directory(self, title, preferred_dir=None, parent=None):
+        options = {'title': title}
+        initialdir = self._get_destination_initialdir(preferred_dir=preferred_dir)
+        if initialdir:
+            options['initialdir'] = initialdir
+        if parent is not None and parent.winfo_exists():
+            options['parent'] = parent
+        return filedialog.askdirectory(**options)
+
     def select_destination_folder_slot(self, folder_number):
-        folder = filedialog.askdirectory(title=f"분류 폴더 {folder_number} 선택")
+        folder = self._ask_destination_directory(f"분류 폴더 {folder_number} 선택")
         if folder:
             self.destination_folders[folder_number] = folder
             self.update_labels()
@@ -948,27 +968,84 @@ class PhotoSorterApp:
         # 200밀리초 후에 display_photo 호출
         self.resize_job = self.root.after(200, self.display_photo)
 
-    def select_all_destination_folders(self):
+    def select_all_destination_folders(self, folder_labels=None, parent=None):
+        if folder_labels is None and self._dest_popup is not None and self._dest_popup.winfo_exists():
+            folder_labels = self._dest_folder_labels
+        if parent is None and self._dest_popup is not None and self._dest_popup.winfo_exists():
+            parent = self._dest_popup
+
+        current_initialdir = self._get_destination_initialdir()
+        selected_count = 0
         for i in range(1, 10):
-            folder = filedialog.askdirectory(title=f"분류 폴더 {i} 선택")
+            folder = self._ask_destination_directory(
+                f"분류 폴더 {i} 선택",
+                preferred_dir=current_initialdir,
+                parent=parent,
+            )
             if folder:
                 self.destination_folders[i] = folder
+                selected_count += 1
+                next_dir = os.path.dirname(os.path.normpath(folder))
+                if next_dir and os.path.isdir(next_dir):
+                    current_initialdir = next_dir
+                elif os.path.isdir(folder):
+                    current_initialdir = folder
             else:
                 break
-        messagebox.showinfo("분류 폴더 선택 완료", f"{len(self.destination_folders)}개의 폴더를 선택했습니다.")
+
+        if selected_count == 0:
+            self._set_feedback("분류 폴더 일괄 선택을 취소했습니다", 'secondary')
+            if parent is not None and parent.winfo_exists():
+                parent.lift()
+                parent.focus_set()
+            return
+
+        if folder_labels:
+            for idx, label in enumerate(folder_labels, start=1):
+                if label is not None and label.winfo_exists():
+                    path = self.destination_folders.get(idx)
+                    label.config(
+                        text=f"분류 폴더 {idx}: {path if path else '선택되지 않음'}",
+                        fg=self.THEME['text_primary'] if path else self.THEME['text_muted'],
+                    )
+
         self.update_labels()  # 레이블 업데이트
         self.save_settings()
         self._set_feedback(f"분류 폴더 {len(self.destination_folders)}개가 연결되었습니다", 'info')
+        info_kwargs = {'parent': parent} if (parent is not None and parent.winfo_exists()) else {}
+        messagebox.showinfo(
+            "분류 폴더 선택 완료",
+            f"{len(self.destination_folders)}개의 폴더를 선택했습니다.",
+            **info_kwargs,
+        )
+        if parent is not None and parent.winfo_exists():
+            parent.lift()
+            parent.focus_set()
+
+    def _close_destination_popup(self, popup):
+        if self._dest_popup is popup:
+            self._dest_popup = None
+            self._dest_folder_labels = None
+            self._dest_batch_button = None
+        if popup.winfo_exists():
+            popup.destroy()
 
     def select_specific_destination_folders(self):
+        if self._dest_popup is not None and self._dest_popup.winfo_exists():
+            self._dest_popup.lift()
+            self._dest_popup.focus_set()
+            return
+
         popup = Toplevel(self.root)
         popup.title("분류 폴더 선택")
-        popup.geometry("640x480")
+        popup.geometry("660x500")
+        popup.minsize(520, 460)
         popup.configure(bg=self.THEME['bg_chrome'])
         popup.transient(self.root)
         popup.grab_set()
         popup.focus_set()
-        popup.bind("<Escape>", lambda e: popup.destroy())  # ESC 키로 창 닫기
+        popup.bind("<Escape>", lambda e: self._close_destination_popup(popup))  # ESC 키로 창 닫기
+        popup.protocol("WM_DELETE_WINDOW", lambda: self._close_destination_popup(popup))
         popup.columnconfigure(1, weight=1)
 
         tk.Label(
@@ -1020,25 +1097,44 @@ class PhotoSorterApp:
                 pady=3,
             ).grid(row=i, column=3, padx=(4, 14), pady=5)
 
-        # 분류 폴더 초기화 및 닫기 버튼 추가
+        tk.Frame(popup, bg=self.THEME['border_subtle'], height=1).grid(
+            row=10, column=0, columnspan=4, sticky='ew', padx=14, pady=(10, 0)
+        )
+
+        footer_frame = tk.Frame(popup, bg=self.THEME['bg_chrome'])
+        footer_frame.grid(row=11, column=0, columnspan=4, sticky='ew', padx=14, pady=(10, 12))
+
+        batch_button = self._make_button(
+            footer_frame,
+            self._format_button_with_shortcut("순서대로 일괄 선택", 'select_all_destination_folders'),
+            lambda: self.select_all_destination_folders(folder_labels, parent=popup),
+            padx=12,
+            pady=5,
+        )
+        batch_button.pack(side=tk.LEFT, padx=(0, 8))
+
         reset_button = self._make_button(
-            popup,
+            footer_frame,
             "모든 분류 폴더 초기화",
             lambda: self.reset_destination_folders(folder_labels),
             variant='danger',
             padx=12,
             pady=5,
         )
-        reset_button.grid(row=10, column=0, columnspan=2, sticky='w', padx=14, pady=(14, 12))
+        reset_button.pack(side=tk.LEFT)
 
         close_button = self._make_button(
-            popup,
+            footer_frame,
             "닫기",
-            popup.destroy,
+            lambda: self._close_destination_popup(popup),
             padx=12,
             pady=5,
         )
-        close_button.grid(row=10, column=2, columnspan=2, sticky='e', padx=14, pady=(14, 12))
+        close_button.pack(side=tk.RIGHT)
+
+        self._dest_popup = popup
+        self._dest_folder_labels = folder_labels
+        self._dest_batch_button = batch_button
 
     def clear_specific_folder(self, folder_number, folder_label):
         self.destination_folders.pop(folder_number, None)
@@ -1052,7 +1148,10 @@ class PhotoSorterApp:
         self._set_feedback(f"분류 폴더 [{folder_number}] 연결을 비웠습니다", 'info')
 
     def reset_destination_folders(self, folder_labels):
-        result = messagebox.askquestion("분류 폴더 초기화", "모든 분류 폴더를 초기화하시겠습니까?", icon='warning')
+        ask_kwargs = {'icon': 'warning'}
+        if self._dest_popup is not None and self._dest_popup.winfo_exists():
+            ask_kwargs['parent'] = self._dest_popup
+        result = messagebox.askquestion("분류 폴더 초기화", "모든 분류 폴더를 초기화하시겠습니까?", **ask_kwargs)
         if result == 'yes':
             self.destination_folders.clear()
             # 폴더 레이블 업데이트
@@ -1065,9 +1164,18 @@ class PhotoSorterApp:
             self.update_labels()  # 메인 윈도우의 레이블 업데이트
             self.save_settings()  # 설정 저장
             self._set_feedback("모든 분류 폴더를 초기화했습니다", 'info')
+        if self._dest_popup is not None and self._dest_popup.winfo_exists():
+            self._dest_popup.lift()
+            self._dest_popup.focus_set()
 
     def update_specific_folder(self, folder_number, folder_label):
-        folder = filedialog.askdirectory(title=f"분류 폴더 {folder_number} 선택")
+        parent = None
+        if folder_label is not None and folder_label.winfo_exists():
+            parent = folder_label.winfo_toplevel()
+        folder = self._ask_destination_directory(
+            f"분류 폴더 {folder_number} 선택",
+            parent=parent,
+        )
         if folder:
             self.destination_folders[folder_number] = folder
             if folder_label is not None and folder_label.winfo_exists():
@@ -1079,6 +1187,9 @@ class PhotoSorterApp:
             self.save_settings()
             folder_name = os.path.basename(os.path.normpath(folder)) or folder
             self._set_feedback(f"분류 폴더 [{folder_number}] 연결됨: {folder_name}", 'info')
+        if parent is not None and parent.winfo_exists():
+            parent.lift()
+            parent.focus_set()
 
     def toggle_sorting_mode(self):
         if not self.source_folder:

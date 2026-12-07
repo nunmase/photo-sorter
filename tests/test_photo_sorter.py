@@ -956,3 +956,127 @@ class UiLayoutAndControlsTests(unittest.TestCase):
         app.clear_shortcut('select_source_folder', app.shortcut_key_labels['select_source_folder'])
         app.root.update()
         self.assertEqual(app.source_folder_button.cget('text'), '원본 폴더')
+
+    def test_batch_selection_moved_into_destination_popup_and_syncs_labels_and_shortcut(self):
+        sub1 = self.source / '무대'
+        sub2 = self.source / '인물'
+        sub1.mkdir()
+        sub2.mkdir()
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.update_labels()
+        app.root.update()
+
+        self.assertFalse(hasattr(app, 'all_dest_button'))
+        toolbar_button_texts = [
+            w.cget('text')
+            for w in app.button_frame.winfo_children()
+            if isinstance(w, tk.Button)
+        ]
+        self.assertTrue(all('일괄 선택' not in text for text in toolbar_button_texts))
+
+        app.set_shortcuts()
+        popup_keys = self._get_popup(app.root)
+        app.wait_for_key(
+            popup_keys,
+            'select_all_destination_folders',
+            app.shortcut_key_labels['select_all_destination_folders'],
+        )
+        app.capture_key(SimpleNamespace(keysym='b', char='b', widget=popup_keys))
+        app._close_shortcuts_popup(popup_keys)
+        app.root.update()
+
+        app.select_specific_destination_folders()
+        popup_dest = app._dest_popup
+        popup_dest.geometry('660x500+-2000+-2000')
+        app.root.update()
+
+        self.assertEqual(app._dest_batch_button.cget('text'), '순서대로 일괄 선택 (b)')
+        footer_texts = [
+            w.cget('text')
+            for w in app._dest_batch_button.master.winfo_children()
+            if isinstance(w, tk.Button)
+        ]
+        self.assertIn('모든 분류 폴더 초기화', footer_texts)
+        self.assertIn('닫기', footer_texts)
+
+        with patch('photo_sorter.filedialog.askdirectory', side_effect=[str(sub1), str(sub2), '']):
+            app._dest_batch_button.invoke()
+        app.root.update()
+
+        self.assertEqual(app.destination_folders, {1: str(sub1), 2: str(sub2)})
+        self.assertEqual(app._dest_folder_labels[0].cget('text'), f'분류 폴더 1: {sub1}')
+        self.assertEqual(app._dest_folder_labels[1].cget('text'), f'분류 폴더 2: {sub2}')
+        self.assertEqual(app._dest_folder_labels[2].cget('text'), '분류 폴더 3: 선택되지 않음')
+        self.assertEqual(app.dest_slot_widgets[1]['name'].cget('text'), '무대')
+        self.assertEqual(app.dest_slot_widgets[2]['name'].cget('text'), '인물')
+        saved = json.loads(Path(app.get_settings_path()).read_text(encoding='utf-8'))
+        self.assertEqual(saved['destination_folders'], {'1': str(sub1), '2': str(sub2)})
+
+        with patch('photo_sorter.messagebox.showinfo') as mock_showinfo, \
+             patch('photo_sorter.filedialog.askdirectory', side_effect=['']):
+            app._dest_batch_button.invoke()
+        app.root.update()
+
+        self.assertEqual(app.destination_folders, {1: str(sub1), 2: str(sub2)})
+        mock_showinfo.assert_not_called()
+        self.assertIn('취소', app.feedback_label.cget('text'))
+
+    def test_destination_directory_pickers_start_at_source_folder_and_batch_tracks_parent(self):
+        sub_stage = self.source / '무대'
+        sub_person = self.source / '인물'
+        external = self.base / '외부'
+        ext_a = external / 'A'
+        ext_b = external / 'B'
+        for folder in (sub_stage, sub_person, ext_a, ext_b):
+            folder.mkdir(parents=True)
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.update_labels()
+        app.root.update()
+
+        with patch('photo_sorter.filedialog.askdirectory', return_value=str(sub_stage)) as mock_ask:
+            app.select_destination_folder_slot(1)
+        self.assertEqual(mock_ask.call_args.kwargs.get('initialdir'), str(self.source))
+
+        app.select_specific_destination_folders()
+        popup_dest = app._dest_popup
+        popup_dest.geometry('660x500+-2000+-2000')
+        app.root.update()
+
+        with patch('photo_sorter.filedialog.askdirectory', return_value=str(sub_person)) as mock_ask:
+            app.update_specific_folder(2, app._dest_folder_labels[1])
+        self.assertEqual(mock_ask.call_args.kwargs.get('initialdir'), str(self.source))
+        self.assertIs(mock_ask.call_args.kwargs.get('parent'), popup_dest)
+
+        app._close_destination_popup(popup_dest)
+        app.root.update()
+
+        with patch('photo_sorter.filedialog.askdirectory', side_effect=[str(sub_stage), str(sub_person), '']) as mock_ask:
+            app.function_map['select_all_destination_folders']()
+        self.assertEqual(mock_ask.call_args_list[0].kwargs.get('initialdir'), str(self.source))
+        self.assertEqual(mock_ask.call_args_list[1].kwargs.get('initialdir'), str(self.source))
+
+        with patch('photo_sorter.filedialog.askdirectory', side_effect=[str(ext_a), str(ext_b), '']) as mock_ask:
+            app.function_map['select_all_destination_folders']()
+        self.assertEqual(mock_ask.call_args_list[0].kwargs.get('initialdir'), str(self.source))
+        self.assertEqual(mock_ask.call_args_list[1].kwargs.get('initialdir'), str(external))
+
+        with patch('photo_sorter.filedialog.askdirectory', return_value='') as mock_ask:
+            app.select_source_folder()
+        self.assertEqual(mock_ask.call_args.kwargs.get('title'), '원본 폴더 선택')
+        self.assertNotIn('initialdir', mock_ask.call_args.kwargs)
+
+        for empty_or_missing in ('', str(self.base / 'missing_dir')):
+            app.source_folder = empty_or_missing
+            with patch('photo_sorter.filedialog.askdirectory', return_value='') as mock_ask:
+                app.select_destination_folder_slot(3)
+            self.assertNotIn('initialdir', mock_ask.call_args.kwargs)
+
+        app.source_folder = ''
+        with patch('photo_sorter.filedialog.askdirectory', side_effect=[str(ext_a), str(ext_b), '']) as mock_ask:
+            app.select_all_destination_folders()
+        self.assertNotIn('initialdir', mock_ask.call_args_list[0].kwargs)
+        self.assertEqual(mock_ask.call_args_list[1].kwargs.get('initialdir'), str(external))
