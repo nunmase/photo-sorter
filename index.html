@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>사진 분류 프로그램 2.0</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="toolbar">
+        <div class="toolbar-left">
+          <button id="btn-source" class="btn btn-secondary" type="button">원본 폴더</button>
+          <button id="btn-dest" class="btn btn-secondary" type="button">분류 폴더</button>
+          <button id="btn-shortcuts" class="btn btn-secondary" type="button">단축키</button>
+          <div class="toolbar-sep" aria-hidden="true"></div>
+          <label class="sort-group">
+            <span class="sort-label">정렬</span>
+            <select id="sort-select" class="sort-select" aria-label="정렬 기준">
+              <option value="파일 이름 오름차순">파일 이름 오름차순</option>
+              <option value="파일 이름 내림차순">파일 이름 내림차순</option>
+              <option value="수정 날짜 오름차순">수정 날짜 오름차순</option>
+              <option value="수정 날짜 내림차순">수정 날짜 내림차순</option>
+              <option value="촬영 날짜 오름차순">촬영 날짜 오름차순</option>
+              <option value="촬영 날짜 내림차순">촬영 날짜 내림차순</option>
+            </select>
+          </label>
+        </div>
+        <div class="toolbar-right">
+          <button id="btn-undo" class="btn btn-secondary" type="button">실행 취소</button>
+          <button id="btn-sort" class="btn btn-primary btn-bold" type="button">분류 시작</button>
+        </div>
+      </header>
+
+      <div class="meta-bar">
+        <span id="mode-badge" class="mode-badge badge-idle">대기</span>
+        <span id="info-label" class="info-label">원본 폴더: 없음  ·  분류 폴더: 0/9</span>
+        <span id="photo-meta-label" class="photo-meta-label muted">사진 없음</span>
+      </div>
+
+      <main id="stage" class="stage">
+        <div id="empty-state" class="empty-state">
+          <div class="empty-title">원본 폴더를 선택해 사진을 불러오세요</div>
+          <p class="empty-body">
+            상단 <strong>원본 폴더</strong> 버튼이나 폴더·사진 파일 드래그 앤 드롭으로 바로 열 수 있습니다.<br />
+            하단 1~9번 카드에 분류 폴더를 연결한 뒤 숫자 키로 빠르게 분류하세요.
+          </p>
+        </div>
+        <img id="stage-img" class="stage-img hidden" alt="미리보기 사진" draggable="false" />
+      </main>
+
+      <footer class="bottom-chrome">
+        <div id="dest-bar" class="dest-bar"></div>
+        <div class="status-bar">
+          <span id="feedback-label" class="feedback-label tone-secondary">
+            준비됨 · 원본 폴더와 분류 폴더를 선택한 뒤 [분류 시작]을 누르세요
+          </span>
+          <span id="history-label" class="history-label">되돌리기 가능: 0건</span>
+        </div>
+      </footer>
+    </div>
+
+    <div id="modal-root" class="modal-root hidden" aria-modal="true" role="dialog"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,324 @@
+use crate::cli::{clean_path_string, resolve_startup_source, StartupSource};
+use crate::fs_ops::{
+    apply_preset_subfolders, count_photos_in_folder, is_same_path, list_photo_files,
+    move_without_overwrite, parse_preset_folder_names, sort_photo_files,
+};
+use crate::image_ops::{get_taken_date_timestamp, PhotoCacheState, PhotoMetaResponse};
+use crate::settings::{
+    get_settings_path, load_settings_raw, sanitize_settings, save_settings_atomic, AppSettings,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tauri::{ipc::Response, State};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveRecord {
+    pub source_path: String,
+    pub dest_path: String,
+    pub filename: String,
+    pub dest_folder: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitAppPayload {
+    pub startup: StartupSource,
+    pub settings: AppSettings,
+    pub settings_recovered: bool,
+    pub photos: Vec<String>,
+    pub initial_index: usize,
+    pub dest_counts: HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanFolderPayload {
+    pub photos: Vec<String>,
+    pub initial_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PresetApplyResult {
+    pub slots: HashMap<u8, String>,
+    pub created_count: usize,
+    pub reused_count: usize,
+}
+
+pub struct AppBackendState {
+    pub startup_source: Mutex<StartupSource>,
+    pub photo_cache: Arc<PhotoCacheState>,
+    pub file_op_lock: tokio::sync::Mutex<()>,
+    pub move_history: Mutex<Vec<MoveRecord>>,
+}
+
+impl AppBackendState {
+    pub fn new(startup: StartupSource) -> Self {
+        Self {
+            startup_source: Mutex::new(startup),
+            photo_cache: Arc::new(PhotoCacheState::new(12)),
+            file_op_lock: tokio::sync::Mutex::new(()),
+            move_history: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+fn scan_sorted_photos(
+    folder: &str,
+    sort_option: &str,
+    preserve_filename: Option<&str>,
+) -> Result<(Vec<String>, usize), String> {
+    let dir = Path::new(folder);
+    if !dir.is_dir() {
+        return Err(format!("폴더를 찾을 수 없습니다.\n{}", folder));
+    }
+    let files = list_photo_files(dir)?;
+    let sorted = sort_photo_files(dir, files, sort_option, get_taken_date_timestamp);
+    let idx = preserve_filename
+        .and_then(|target| {
+            sorted
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(target))
+        })
+        .unwrap_or(0);
+    Ok((sorted, idx))
+}
+
+#[tauri::command]
+pub async fn init_app(state: State<'_, AppBackendState>) -> Result<InitAppPayload, String> {
+    let startup = state
+        .startup_source
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+
+    let settings_path = get_settings_path();
+    let (raw_cfg, backup_path) = load_settings_raw(&settings_path);
+    let settings_recovered = raw_cfg.is_none() && (backup_path.is_some() || settings_path.exists());
+    let mut settings = raw_cfg.map(sanitize_settings).unwrap_or_default();
+
+    let mut initial_filename = startup.initial_filename.clone();
+    if let Some(cli_folder) = startup.folder.as_ref() {
+        settings.source_folder = cli_folder.clone();
+        settings
+            .destination_folders
+            .retain(|_, v| !is_same_path(v, &settings.source_folder));
+    } else {
+        initial_filename = None;
+    }
+
+    let source_clone = settings.source_folder.clone();
+    let sort_clone = settings.selected_sort_option.clone();
+    let (photos, initial_index) = if !source_clone.is_empty() && Path::new(&source_clone).is_dir() {
+        tokio::task::spawn_blocking(move || {
+            scan_sorted_photos(&source_clone, &sort_clone, initial_filename.as_deref())
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        (Vec::new(), 0)
+    };
+
+    let dest_counts = settings
+        .destination_folders
+        .iter()
+        .map(|(k, v)| (k.clone(), count_photos_in_folder(Path::new(v))))
+        .collect();
+
+    Ok(InitAppPayload {
+        startup,
+        settings,
+        settings_recovered,
+        photos,
+        initial_index,
+        dest_counts,
+    })
+}
+
+#[tauri::command]
+pub async fn scan_folder(
+    folder: String,
+    sort_option: String,
+    preserve_filename: Option<String>,
+    state: State<'_, AppBackendState>,
+) -> Result<ScanFolderPayload, String> {
+    state.photo_cache.invalidate_preloads();
+    let (photos, initial_index) = tokio::task::spawn_blocking(move || {
+        scan_sorted_photos(&folder, &sort_option, preserve_filename.as_deref())
+    })
+    .await
+    .map_err(|e| format!("스캔 작업 오류: {}", e))??;
+
+    Ok(ScanFolderPayload {
+        photos,
+        initial_index,
+    })
+}
+
+#[tauri::command]
+pub async fn get_photo_meta(
+    path: String,
+    state: State<'_, AppBackendState>,
+) -> Result<PhotoMetaResponse, String> {
+    let cache = Arc::clone(&state.photo_cache);
+    tokio::task::spawn_blocking(move || {
+        let rendered = cache.get_or_load(Path::new(&path))?;
+        Ok(PhotoMetaResponse {
+            width: rendered.width,
+            height: rendered.height,
+            mime: rendered.mime.clone(),
+        })
+    })
+    .await
+    .map_err(|e| format!("사진 메타 읽기 오류: {}", e))?
+}
+
+#[tauri::command]
+pub async fn get_photo_bytes(
+    path: String,
+    state: State<'_, AppBackendState>,
+) -> Result<Response, String> {
+    let cache = Arc::clone(&state.photo_cache);
+    let rendered = tokio::task::spawn_blocking(move || cache.get_or_load(Path::new(&path)))
+        .await
+        .map_err(|e| format!("사진 읽기 오류: {}", e))??;
+    Ok(Response::new(rendered.bytes.clone()))
+}
+
+#[tauri::command]
+pub fn preload_photos(paths: Vec<String>, state: State<'_, AppBackendState>) {
+    state.photo_cache.preload_paths(paths);
+}
+
+#[tauri::command]
+pub fn clear_photo_cache(state: State<'_, AppBackendState>) {
+    state.photo_cache.clear();
+}
+
+#[tauri::command]
+pub async fn move_photo(
+    source_folder: String,
+    dest_folder: String,
+    filename: String,
+    state: State<'_, AppBackendState>,
+) -> Result<MoveRecord, String> {
+    let _guard = state.file_op_lock.lock().await;
+    let src_path = PathBuf::from(&source_folder).join(&filename);
+    let dst_path = PathBuf::from(&dest_folder).join(&filename);
+    let src_move = src_path.clone();
+    let dst_move = dst_path.clone();
+
+    tokio::task::spawn_blocking(move || move_without_overwrite(&src_move, &dst_move))
+        .await
+        .map_err(|e| format!("이동 작업 오류: {}", e))??;
+
+    let record = MoveRecord {
+        source_path: clean_path_string(&src_path),
+        dest_path: clean_path_string(&dst_path),
+        filename,
+        dest_folder,
+    };
+    if let Ok(mut hist) = state.move_history.lock() {
+        hist.push(record.clone());
+    }
+    Ok(record)
+}
+
+#[tauri::command]
+pub async fn undo_move(state: State<'_, AppBackendState>) -> Result<MoveRecord, String> {
+    let _guard = state.file_op_lock.lock().await;
+    let last = state
+        .move_history
+        .lock()
+        .map_err(|_| "기록 잠금 오류".to_string())?
+        .last()
+        .cloned()
+        .ok_or_else(|| "실행 취소할 작업이 없습니다.".to_string())?;
+
+    let dst_restore = PathBuf::from(&last.dest_path);
+    let src_restore = PathBuf::from(&last.source_path);
+    if !dst_restore.exists() {
+        return Err(format!("이동된 파일을 찾을 수 없습니다.\n{}", last.dest_path));
+    }
+    let Some(parent_dir) = src_restore.parent() else {
+        return Err("복원할 원본 폴더가 없습니다.".to_string());
+    };
+    if !parent_dir.is_dir() {
+        return Err(format!(
+            "원본 폴더를 찾을 수 없습니다.\n{}",
+            parent_dir.display()
+        ));
+    }
+
+    tokio::task::spawn_blocking(move || move_without_overwrite(&dst_restore, &src_restore))
+        .await
+        .map_err(|e| format!("실행 취소 작업 오류: {}", e))??;
+
+    if let Ok(mut hist) = state.move_history.lock() {
+        hist.pop();
+    }
+    Ok(last)
+}
+
+#[tauri::command]
+pub fn get_last_moved(state: State<'_, AppBackendState>) -> Option<MoveRecord> {
+    state.move_history.lock().ok().and_then(|h| h.last().cloned())
+}
+
+#[tauri::command]
+pub fn count_photos(folders: HashMap<String, String>) -> HashMap<String, usize> {
+    folders
+        .into_iter()
+        .map(|(k, v)| (k, count_photos_in_folder(Path::new(&v))))
+        .collect()
+}
+
+#[tauri::command]
+pub fn validate_preset_text(raw_text: String) -> Result<Vec<String>, String> {
+    parse_preset_folder_names(&raw_text)
+}
+
+#[tauri::command]
+pub fn apply_preset(
+    source_folder: String,
+    folder_names: Vec<String>,
+) -> Result<PresetApplyResult, String> {
+    let (slots, created_count, reused_count) =
+        apply_preset_subfolders(Path::new(&source_folder), &folder_names)?;
+    Ok(PresetApplyResult {
+        slots,
+        created_count,
+        reused_count,
+    })
+}
+
+#[tauri::command]
+pub fn save_settings(payload: AppSettings) -> Result<(), String> {
+    let settings_path = get_settings_path();
+    save_settings_atomic(&settings_path, &payload)
+}
+
+#[tauri::command]
+pub fn resolve_drop_path(raw_path: String) -> StartupSource {
+    resolve_startup_source(&[raw_path])
+}
+
+#[tauri::command]
+pub fn get_parent_dir(path: String) -> Option<String> {
+    if path.trim().is_empty() {
+        return None;
+    }
+    let p = Path::new(&path);
+    if !p.is_dir() {
+        return None;
+    }
+    p.parent()
+        .filter(|parent| parent.is_dir())
+        .map(clean_path_string)
+        .or_else(|| Some(path))
+}
+
+#[tauri::command]
+pub fn check_same_path(path_a: String, path_b: String) -> bool {
+    is_same_path(&path_a, &path_b)
+}

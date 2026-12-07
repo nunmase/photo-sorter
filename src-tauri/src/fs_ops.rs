@@ -1,0 +1,448 @@
+use crate::cli::{absolute_clean_path, clean_path_string};
+use rayon::prelude::*;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use tempfile::Builder;
+
+pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp",
+];
+
+pub const MAX_PRESETS: usize = 9;
+
+pub const SORT_OPTIONS: &[&str] = &[
+    "파일 이름 오름차순",
+    "파일 이름 내림차순",
+    "수정 날짜 오름차순",
+    "수정 날짜 내림차순",
+    "촬영 날짜 오름차순",
+    "촬영 날짜 내림차순",
+];
+
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NaturalChunk {
+    Number { stripped: String, orig_len: usize },
+    Text(String),
+}
+
+impl Ord for NaturalChunk {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (
+                NaturalChunk::Number { stripped: a, orig_len: al },
+                NaturalChunk::Number { stripped: b, orig_len: bl },
+            ) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)).then_with(|| al.cmp(bl)),
+            (NaturalChunk::Number { .. }, NaturalChunk::Text(_)) => Ordering::Less,
+            (NaturalChunk::Text(_), NaturalChunk::Number { .. }) => Ordering::Greater,
+            (NaturalChunk::Text(a), NaturalChunk::Text(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for NaturalChunk {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaturalSortKey {
+    chunks: Vec<NaturalChunk>,
+    raw: String,
+}
+
+impl Ord for NaturalSortKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.chunks.cmp(&other.chunks).then_with(|| self.raw.cmp(&other.raw))
+    }
+}
+
+impl PartialOrd for NaturalSortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub fn natural_sort_key(text: &str) -> NaturalSortKey {
+    let mut chunks = Vec::new();
+    let mut current_start = 0usize;
+    let mut in_digits: Option<bool> = None;
+
+    for (idx, ch) in text.char_indices() {
+        let is_digit = ch.is_ascii_digit();
+        match in_digits {
+            Some(prev) if prev == is_digit => {}
+            Some(prev) => {
+                let slice = &text[current_start..idx];
+                push_chunk(&mut chunks, slice, prev);
+                current_start = idx;
+                in_digits = Some(is_digit);
+            }
+            None => {
+                current_start = idx;
+                in_digits = Some(is_digit);
+            }
+        }
+    }
+    if let Some(last_is_digit) = in_digits {
+        push_chunk(&mut chunks, &text[current_start..], last_is_digit);
+    }
+
+    NaturalSortKey {
+        chunks,
+        raw: text.to_string(),
+    }
+}
+
+fn push_chunk(out: &mut Vec<NaturalChunk>, slice: &str, is_digit: bool) {
+    if slice.is_empty() {
+        return;
+    }
+    if is_digit {
+        let stripped = slice.trim_start_matches('0');
+        out.push(NaturalChunk::Number {
+            stripped: stripped.to_string(),
+            orig_len: slice.len(),
+        });
+    } else {
+        out.push(NaturalChunk::Text(slice.to_lowercase()));
+    }
+}
+
+pub fn is_same_path(path_a: &str, path_b: &str) -> bool {
+    if path_a.trim().is_empty() || path_b.trim().is_empty() {
+        return false;
+    }
+    let a = clean_path_string(&absolute_clean_path(Path::new(path_a)));
+    let b = clean_path_string(&absolute_clean_path(Path::new(path_b)));
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
+pub fn validate_folder_name(raw_name: &str) -> Result<String, String> {
+    let clean = raw_name.trim();
+    if clean.is_empty() {
+        return Err("폴더 이름이 비어 있습니다.".to_string());
+    }
+    if clean == "." || clean == ".." {
+        return Err(format!("사용할 수 없는 폴더 이름입니다: {}", clean));
+    }
+    if clean.ends_with('.') || clean.ends_with(' ') {
+        return Err(format!("폴더 이름 끝에는 마침표나 공백을 쓸 수 없습니다: {}", clean));
+    }
+    if clean.chars().any(|c| (c as u32) < 32 || "<>:\"/\\|?*".contains(c)) {
+        return Err(format!("폴더 이름에 사용할 수 없는 문자가 있습니다: {}", clean));
+    }
+    let upper = clean.to_ascii_uppercase();
+    let base_upper = upper.split('.').next().unwrap_or("");
+    if WINDOWS_RESERVED_NAMES.contains(&upper.as_str())
+        || WINDOWS_RESERVED_NAMES.contains(&base_upper)
+    {
+        return Err(format!("Windows 예약 이름은 사용할 수 없습니다: {}", clean));
+    }
+    Ok(clean.to_string())
+}
+
+pub fn parse_preset_folder_names(raw_text: &str) -> Result<Vec<String>, String> {
+    let mut cleaned = Vec::new();
+    let mut seen = HashSet::new();
+
+    for line in raw_text.replace("\r\n", "\n").split('\n') {
+        for part in line.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let valid = validate_folder_name(trimmed)?;
+            let norm = valid.to_lowercase();
+            if !seen.insert(norm) {
+                return Err(format!("중복된 폴더 이름이 있습니다: {}", valid));
+            }
+            cleaned.push(valid);
+        }
+    }
+
+    if cleaned.is_empty() {
+        return Err("하위 폴더 이름을 1개 이상 입력하세요.".to_string());
+    }
+    if cleaned.len() > 9 {
+        return Err("하위 폴더는 최대 9개까지 지정할 수 있습니다.".to_string());
+    }
+    Ok(cleaned)
+}
+
+pub fn is_supported_photo_filename(name: &str) -> bool {
+    if name.starts_with('.') {
+        return false;
+    }
+    let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+}
+
+pub fn list_photo_files(folder_path: &Path) -> Result<Vec<String>, String> {
+    let entries = fs::read_dir(folder_path)
+        .map_err(|e| format!("폴더를 읽지 못했습니다: {}", e))?;
+    let mut result = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_supported_photo_filename(&name) {
+            result.push(name);
+        }
+    }
+    Ok(result)
+}
+
+pub fn count_photos_in_folder(folder_path: &Path) -> usize {
+    if !folder_path.is_dir() {
+        return 0;
+    }
+    list_photo_files(folder_path).map(|v| v.len()).unwrap_or(0)
+}
+
+fn safe_mtime_nanos(path: &Path) -> u128 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+pub fn sort_photo_files<F>(
+    source_folder: &Path,
+    mut photo_files: Vec<String>,
+    sort_option: &str,
+    taken_date_fn: F,
+) -> Vec<String>
+where
+    F: Fn(&Path) -> Option<i64> + Sync + Send,
+{
+    match sort_option {
+        "파일 이름 내림차순" => {
+            photo_files.sort_by_cached_key(|name| natural_sort_key(name));
+            photo_files.reverse();
+            photo_files
+        }
+        "수정 날짜 오름차순" => {
+            let mut keyed: Vec<(u128, NaturalSortKey, String)> = photo_files
+                .into_par_iter()
+                .map(|name| {
+                    let mtime = safe_mtime_nanos(&source_folder.join(&name));
+                    let nkey = natural_sort_key(&name);
+                    (mtime, nkey, name)
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            keyed.into_iter().map(|x| x.2).collect()
+        }
+        "수정 날짜 내림차순" => {
+            let mut keyed: Vec<(u128, NaturalSortKey, String)> = photo_files
+                .into_par_iter()
+                .map(|name| {
+                    let mtime = safe_mtime_nanos(&source_folder.join(&name));
+                    let nkey = natural_sort_key(&name);
+                    (mtime, nkey, name)
+                })
+                .collect();
+            keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            keyed.into_iter().map(|x| x.2).collect()
+        }
+        "촬영 날짜 오름차순" | "촬영 날짜 내림차순" => {
+            let reverse = sort_option == "촬영 날짜 내림차순";
+            let mut keyed: Vec<(i64, NaturalSortKey, String)> = photo_files
+                .into_par_iter()
+                .map(|name| {
+                    let ts = taken_date_fn(&source_folder.join(&name)).unwrap_or(i64::MIN);
+                    let nkey = natural_sort_key(&name);
+                    (ts, nkey, name)
+                })
+                .collect();
+            if reverse {
+                keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            } else {
+                keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            }
+            keyed.into_iter().map(|x| x.2).collect()
+        }
+        _ => {
+            photo_files.sort_by_cached_key(|name| natural_sort_key(name));
+            photo_files
+        }
+    }
+}
+
+pub fn move_without_overwrite(source_path: &Path, destination_path: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(destination_path).is_ok() {
+        return Err(format!(
+            "같은 이름의 파일 또는 폴더가 있습니다.\n{}",
+            destination_path.display()
+        ));
+    }
+    if fs::symlink_metadata(source_path).is_err() {
+        return Err(format!(
+            "원본 파일을 찾을 수 없습니다.\n{}",
+            source_path.display()
+        ));
+    }
+
+    match fs::rename(source_path, destination_path) {
+        Ok(()) => return Ok(()),
+        Err(err) => {
+            let raw = err.raw_os_error();
+            let is_cross_device = err.kind() == std::io::ErrorKind::CrossesDevices
+                || raw == Some(17) // ERROR_NOT_SAME_DEVICE on Windows, EXDEV on Unix
+                || raw == Some(18); // EXDEV on some systems
+            if !is_cross_device {
+                return Err(format!("파일 이동 중 오류가 발생했습니다: {}", err));
+            }
+        }
+    }
+
+    let dest_folder = destination_path.parent().unwrap_or_else(|| Path::new("."));
+    let temp_dir = Builder::new()
+        .prefix(".ps_tmp_")
+        .tempdir_in(dest_folder)
+        .map_err(|e| format!("임시 스테이징 폴더를 만들 수 없습니다: {}", e))?;
+    let staged_path = temp_dir.path().join("photo");
+
+    fs::copy(source_path, &staged_path)
+        .map_err(|e| format!("파일 복사 중 오류가 발생했습니다: {}", e))?;
+
+    if fs::symlink_metadata(destination_path).is_ok() {
+        return Err(format!(
+            "같은 이름의 파일 또는 폴더가 있습니다.\n{}",
+            destination_path.display()
+        ));
+    }
+
+    fs::rename(&staged_path, destination_path)
+        .map_err(|e| format!("대상 파일 확정 중 오류가 발생했습니다: {}", e))?;
+
+    if let Err(err) = fs::remove_file(source_path) {
+        if let Ok(meta) = fs::symlink_metadata(destination_path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(destination_path, perms);
+            }
+        }
+        let _ = fs::remove_file(destination_path);
+        return Err(format!("원본 파일 정리 중 오류가 발생했습니다: {}", err));
+    }
+
+    Ok(())
+}
+
+pub fn apply_preset_subfolders(
+    source_folder: &Path,
+    folder_names: &[String],
+) -> Result<(HashMap<u8, String>, usize, usize), String> {
+    if !source_folder.is_dir() {
+        return Err("유효한 원본 폴더가 없습니다.".to_string());
+    }
+    let mut slots = HashMap::new();
+    let mut created = 0usize;
+    let mut reused = 0usize;
+
+    for (idx, raw_name) in folder_names.iter().take(9).enumerate() {
+        let name = validate_folder_name(raw_name)?;
+        let target = source_folder.join(&name);
+        if target.exists() {
+            if !target.is_dir() {
+                return Err(format!(
+                    "같은 이름의 파일이 있어 폴더를 연결할 수 없습니다: {}",
+                    target.display()
+                ));
+            }
+            reused += 1;
+        } else {
+            fs::create_dir_all(&target)
+                .map_err(|e| format!("하위 폴더 생성 실패 ({}): {}", name, e))?;
+            created += 1;
+        }
+        slots.insert((idx + 1) as u8, clean_path_string(&target));
+    }
+
+    Ok((slots, created, reused))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn natural_sort_is_case_insensitive_and_numeric() {
+        let mut names = vec![
+            "IMG_10.jpg".to_string(),
+            "img_2.jpg".to_string(),
+            "IMG_1.jpg".to_string(),
+            "a_02.jpg".to_string(),
+            "A_2.jpg".to_string(),
+        ];
+        names.sort_by_cached_key(|n| natural_sort_key(n));
+        assert_eq!(names, vec!["A_2.jpg", "a_02.jpg", "IMG_1.jpg", "img_2.jpg", "IMG_10.jpg"]);
+    }
+
+    #[test]
+    fn folder_validation_and_preset_parsing() {
+        assert_eq!(validate_folder_name("  베스트  ").unwrap(), "베스트");
+        assert!(validate_folder_name("CON").is_err());
+        assert!(validate_folder_name("lpt1.txt").is_err());
+        assert!(validate_folder_name("bad:name").is_err());
+        assert!(validate_folder_name("trailing.").is_err());
+
+        let parsed = parse_preset_folder_names("무대, 인물\n단체").unwrap();
+        assert_eq!(parsed, vec!["무대", "인물", "단체"]);
+        assert!(parse_preset_folder_names("a, A").is_err());
+    }
+
+    #[test]
+    fn move_without_overwrite_blocks_collisions_and_restores() {
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("p1.jpg");
+        let dst_file = dst_dir.join("p1.jpg");
+        fs::write(&src_file, b"original").unwrap();
+        fs::write(&dst_file, b"existing").unwrap();
+
+        // Collision blocks move without clobbering destination
+        assert!(move_without_overwrite(&src_file, &dst_file).is_err());
+        assert_eq!(fs::read(&src_file).unwrap(), b"original");
+        assert_eq!(fs::read(&dst_file).unwrap(), b"existing");
+
+        // Clean move + undo roundtrip
+        fs::remove_file(&dst_file).unwrap();
+        move_without_overwrite(&src_file, &dst_file).unwrap();
+        assert!(!src_file.exists());
+        assert_eq!(fs::read(&dst_file).unwrap(), b"original");
+
+        move_without_overwrite(&dst_file, &src_file).unwrap();
+        assert!(src_file.exists());
+        assert!(!dst_file.exists());
+    }
+}

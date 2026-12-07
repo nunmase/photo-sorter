@@ -1,0 +1,39 @@
+pub mod cli;
+pub mod commands;
+pub mod fs_ops;
+pub mod image_ops;
+pub mod settings;
+
+use cli::resolve_startup_source;
+use commands::AppBackendState;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let startup = resolve_startup_source(&raw_args);
+    let backend = AppBackendState::new(startup);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(backend)
+        .invoke_handler(tauri::generate_handler![
+            commands::init_app,
+            commands::scan_folder,
+            commands::get_photo_meta,
+            commands::get_photo_bytes,
+            commands::preload_photos,
+            commands::clear_photo_cache,
+            commands::move_photo,
+            commands::undo_move,
+            commands::get_last_moved,
+            commands::count_photos,
+            commands::validate_preset_text,
+            commands::apply_preset,
+            commands::save_settings,
+            commands::resolve_drop_path,
+            commands::get_parent_dir,
+            commands::check_same_path,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Photo Sorter");
+}
