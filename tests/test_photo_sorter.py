@@ -749,3 +749,210 @@ class PreviewOrientationTests(unittest.TestCase):
             self.assertEqual(corners, {'TL': 'R', 'TR': 'G', 'BL': 'B', 'BR': 'Y'})
 
         self.assertGreaterEqual(len(set(observed_sizes)), 2)
+
+
+class UiLayoutAndControlsTests(unittest.TestCase):
+    def setUp(self):
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        base = Path(workspace.name)
+        self.base = base
+        self.appdata = base / 'settings'
+        self.source = base / 'source'
+        self.source.mkdir()
+
+        self.enterContext(patch.dict(os.environ, {'APPDATA': str(self.appdata)}))
+        self.enterContext(patch('photo_sorter.messagebox.showerror'))
+        self.enterContext(patch('photo_sorter.messagebox.showinfo'))
+        self.enterContext(patch('photo_sorter.messagebox.showwarning'))
+
+    @staticmethod
+    def close_root(root):
+        try:
+            exists = root.winfo_exists()
+        except tk.TclError:
+            exists = False
+        if not exists:
+            return
+        root.unbind('<Configure>')
+        for callback in root.tk.splitlist(root.tk.call('after', 'info')):
+            root.after_cancel(callback)
+        root.destroy()
+
+    def _new_app(self):
+        root = tk.Tk()
+        self.addCleanup(self.close_root, root)
+        root.geometry('1080x720+-2000+-2000')
+        root.update_idletasks()
+        return PhotoSorterApp(root)
+
+    @staticmethod
+    def _get_popup(root):
+        popup = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+        popup.geometry('520x380+-2000+-2000')
+        root.update()
+        return popup
+
+    def test_destination_bar_displays_folders_and_slot_click_moves_photo(self):
+        dest_stage = self.base / '무대'
+        dest_stage.mkdir()
+        sample = self.source / 'sample.jpg'
+        Image.new('RGB', (40, 20), 'red').save(sample, format='JPEG')
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(dest_stage)}
+        app.update_labels()
+        app.load_photos()
+        app.root.update()
+
+        self.assertEqual(app.dest_slot_widgets[1]['name'].cget('text'), '무대')
+        self.assertEqual(app.dest_slot_widgets[2]['name'].cget('text'), '미지정')
+
+        # Clicking slot in idle mode should guide without moving
+        app.on_destination_slot_click(1)
+        app.root.update()
+        self.assertTrue(sample.exists())
+        self.assertFalse((dest_stage / 'sample.jpg').exists())
+        self.assertIn('[분류 시작]', app.feedback_label.cget('text'))
+
+        # Clicking slot in sorting mode moves the photo and updates feedback/history
+        app.toggle_sorting_mode()
+        app.root.update()
+        self.assertIn('분류 중', app.mode_badge.cget('text'))
+        self.assertEqual(app.sort_button.cget('text'), '분류 중지')
+
+        app.on_destination_slot_click(1)
+        app.root.update()
+        self.assertFalse(sample.exists())
+        self.assertTrue((dest_stage / 'sample.jpg').exists())
+        self.assertIn('sample.jpg', app.feedback_label.cget('text'))
+        self.assertIn('무대', app.feedback_label.cget('text'))
+        self.assertIn('1건', app.history_label.cget('text'))
+
+    def test_photo_meta_and_empty_state_track_oriented_dimensions_and_progress(self):
+        dest_dir = self.base / '인물'
+        dest_dir.mkdir()
+        Image.new('RGB', (120, 60), 'blue').save(self.source / '01_land.jpg', format='JPEG')
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new('RGB', (160, 80), 'green').save(
+            self.source / '02_port_ori6.jpg',
+            format='JPEG',
+            exif=exif.tobytes(),
+        )
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(dest_dir)}
+        app.update_labels()
+        app.load_photos()
+        app.root.update()
+
+        self.assertEqual(app.photo_meta_label.cget('text'), '1 / 2  ·  01_land.jpg  ·  120×60')
+
+        app.move_photo(1)
+        app.root.update()
+        self.assertEqual(app.photo_meta_label.cget('text'), '1 / 1  ·  02_port_ori6.jpg  ·  80×160')
+
+        app.move_photo(1)
+        app.root.update()
+        self.assertEqual(app.photo_meta_label.cget('text'), '사진 없음')
+        self.assertIn('분류할 사진이 없습니다', app.image_label.cget('text'))
+
+        app.undo_move()
+        app.root.update()
+        self.assertEqual(app.photo_meta_label.cget('text'), '1 / 1  ·  02_port_ori6.jpg  ·  80×160')
+        self.assertIn('02_port_ori6.jpg', app.feedback_label.cget('text'))
+
+    def test_clear_shortcut_and_clear_specific_folder_persist_and_sync_ui(self):
+        dest_1 = self.base / '첫폴더'
+        dest_2 = self.base / '둘폴더'
+        dest_1.mkdir()
+        dest_2.mkdir()
+
+        app = self._new_app()
+        app.set_shortcuts()
+        popup = self._get_popup(app.root)
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
+        popup.focus_force()
+        app.root.update()
+        popup.event_generate('<KeyPress-z>', keysym='z')
+        app.root.update()
+
+        self.assertEqual(app.undo_button.cget('text'), '실행 취소 (z)')
+        self.assertIn('z', app.history_label.cget('text'))
+
+        app.clear_shortcut('undo_move', app.shortcut_key_labels['undo_move'])
+        app.root.update()
+        self.assertIsNone(app.shortcuts['undo_move'])
+        self.assertEqual(app.shortcut_key_labels['undo_move'].cget('text'), '현재 단축키: 없음')
+        self.assertFalse(app.root.bind_all('<KeyPress-z>'))
+        saved = json.loads(Path(app.get_settings_path()).read_text(encoding='utf-8'))
+        self.assertIsNone(saved['shortcuts']['undo_move'])
+        self.assertEqual(app.undo_button.cget('text'), '실행 취소')
+        app._close_shortcuts_popup(popup)
+        app.root.update()
+
+        app.destination_folders = {1: str(dest_1), 2: str(dest_2)}
+        app.update_labels()
+        app.select_specific_destination_folders()
+        popup2 = next(w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel))
+        popup2.geometry('640x480+-2000+-2000')
+        app.root.update()
+
+        clear_buttons = [
+            w for w in popup2.winfo_children()
+            if isinstance(w, tk.Button) and w.cget('text') == '비우기'
+        ]
+        self.assertEqual(len(clear_buttons), 9)
+        clear_buttons[0].invoke()
+        app.root.update()
+
+        self.assertNotIn(1, app.destination_folders)
+        self.assertEqual(app.destination_folders.get(2), str(dest_2))
+        saved2 = json.loads(Path(app.get_settings_path()).read_text(encoding='utf-8'))
+        self.assertEqual(saved2['destination_folders'], {'2': str(dest_2)})
+        self.assertEqual(app.dest_slot_widgets[1]['name'].cget('text'), '미지정')
+        self.assertEqual(app.dest_slot_widgets[2]['name'].cget('text'), '둘폴더')
+
+    def test_all_toolbar_buttons_reflect_assigned_and_cleared_shortcuts(self):
+        dest_dir = self.base / '무대'
+        dest_dir.mkdir()
+        Image.new('RGB', (40, 20), 'red').save(self.source / 'sample.jpg', format='JPEG')
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(dest_dir)}
+        app.update_labels()
+        app.load_photos()
+
+        app.set_shortcuts()
+        popup = self._get_popup(app.root)
+        app.wait_for_key(popup, 'select_source_folder', app.shortcut_key_labels['select_source_folder'])
+        app.capture_key(SimpleNamespace(keysym='o', char='o', widget=popup))
+        app.wait_for_key(popup, 'toggle_sorting_mode', app.shortcut_key_labels['toggle_sorting_mode'])
+        app.capture_key(SimpleNamespace(keysym='s', char='s', widget=popup))
+        app.root.update()
+
+        self.assertEqual(app.source_folder_button.cget('text'), '원본 폴더 (o)')
+        self.assertEqual(app.sort_button.cget('text'), '분류 시작 (s)')
+
+        app.toggle_sorting_mode()
+        app.root.update()
+        self.assertEqual(app.sort_button.cget('text'), '분류 중지 (s)')
+        app.toggle_sorting_mode()
+        app.root.update()
+        self.assertEqual(app.sort_button.cget('text'), '분류 시작 (s)')
+
+        # Reassigning 's' to undo_move removes hint from sort_button and displays on undo_button
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
+        app.capture_key(SimpleNamespace(keysym='s', char='s', widget=popup))
+        app.root.update()
+        self.assertEqual(app.sort_button.cget('text'), '분류 시작')
+        self.assertEqual(app.undo_button.cget('text'), '실행 취소 (s)')
+
+        # Clearing select_source_folder restores base button label
+        app.clear_shortcut('select_source_folder', app.shortcut_key_labels['select_source_folder'])
+        app.root.update()
+        self.assertEqual(app.source_folder_button.cget('text'), '원본 폴더')
