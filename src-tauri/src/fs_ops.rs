@@ -3,12 +3,26 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::Builder;
+
+pub const STANDARD_IMAGE_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp",
+];
+
+pub const HEIF_EXTENSIONS: &[&str] = &["heic", "heif"];
+
+pub const RAW_EXTENSIONS: &[&str] = &[
+    "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw",
+];
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp",
+    "heic", "heif",
+    "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw",
 ];
+
+pub const SIDECAR_EXTENSIONS: &[&str] = &["mov", "aae"];
 
 pub const MAX_PRESETS: usize = 9;
 
@@ -182,15 +196,103 @@ pub fn parse_preset_folder_names(raw_text: &str) -> Result<Vec<String>, String> 
     Ok(cleaned)
 }
 
+fn lower_extension(name: &str) -> Option<String> {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+pub fn is_raw_extension(name: &str) -> bool {
+    lower_extension(name)
+        .map(|ext| RAW_EXTENSIONS.contains(&ext.as_str()))
+        .unwrap_or(false)
+}
+
+pub fn is_heif_extension(name: &str) -> bool {
+    lower_extension(name)
+        .map(|ext| HEIF_EXTENSIONS.contains(&ext.as_str()))
+        .unwrap_or(false)
+}
+
 pub fn is_supported_photo_filename(name: &str) -> bool {
     if name.starts_with('.') {
         return false;
     }
-    let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
-        return false;
+    lower_extension(name)
+        .map(|ext| SUPPORTED_EXTENSIONS.contains(&ext.as_str()))
+        .unwrap_or(false)
+}
+
+pub fn find_photo_sidecars(source_folder: &Path, photo_filename: &str) -> Vec<String> {
+    if photo_filename.is_empty() {
+        return Vec::new();
+    }
+    let Some(target_stem) = Path::new(photo_filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+    else {
+        return Vec::new();
     };
-    let lower = ext.to_ascii_lowercase();
-    SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+    if target_stem.is_empty() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(source_folder) else {
+        return Vec::new();
+    };
+
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(stem) = Path::new(&name).file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !stem.eq_ignore_ascii_case(target_stem) {
+            continue;
+        }
+        let is_sidecar = lower_extension(&name)
+            .map(|ext| SIDECAR_EXTENSIONS.contains(&ext.as_str()))
+            .unwrap_or(false);
+        if is_sidecar {
+            matches.push(name);
+        }
+    }
+    matches.sort_by_cached_key(|n| natural_sort_key(n));
+    matches
+}
+
+pub fn format_photo_badge_tags(photo_filename: &str, sidecar_names: &[String]) -> String {
+    let mut tags: Vec<&'static str> = Vec::new();
+    if is_raw_extension(photo_filename) {
+        tags.push("RAW");
+    }
+    let has_mov = sidecar_names
+        .iter()
+        .any(|s| s.to_ascii_lowercase().ends_with(".mov"));
+    let has_aae = sidecar_names
+        .iter()
+        .any(|s| s.to_ascii_lowercase().ends_with(".aae"));
+    if has_mov && has_aae {
+        tags.push("LIVE+AAE");
+    } else if has_mov {
+        tags.push("LIVE");
+    } else if has_aae {
+        tags.push("AAE");
+    }
+    if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", tags.join(" · "))
+    }
 }
 
 pub fn list_photo_files(folder_path: &Path) -> Result<Vec<String>, String> {
@@ -310,8 +412,8 @@ pub fn move_without_overwrite(source_path: &Path, destination_path: &Path) -> Re
         Err(err) => {
             let raw = err.raw_os_error();
             let is_cross_device = err.kind() == std::io::ErrorKind::CrossesDevices
-                || raw == Some(17) // ERROR_NOT_SAME_DEVICE on Windows, EXDEV on Unix
-                || raw == Some(18); // EXDEV on some systems
+                || raw == Some(17)
+                || raw == Some(18);
             if !is_cross_device {
                 return Err(format!("파일 이동 중 오류가 발생했습니다: {}", err));
             }
@@ -350,6 +452,46 @@ pub fn move_without_overwrite(source_path: &Path, destination_path: &Path) -> Re
         return Err(format!("원본 파일 정리 중 오류가 발생했습니다: {}", err));
     }
 
+    Ok(())
+}
+
+pub fn move_bundle_without_overwrite(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+
+    let mut seen_dests = HashSet::new();
+    for (source_path, destination_path) in pairs {
+        if fs::symlink_metadata(source_path).is_err() {
+            return Err(format!(
+                "원본 파일을 찾을 수 없습니다.\n{}",
+                source_path.display()
+            ));
+        }
+        let abs_dest = clean_path_string(&absolute_clean_path(destination_path));
+        let norm_dest = if cfg!(windows) {
+            abs_dest.to_ascii_lowercase()
+        } else {
+            abs_dest
+        };
+        if !seen_dests.insert(norm_dest) || fs::symlink_metadata(destination_path).is_ok() {
+            return Err(format!(
+                "같은 이름의 파일 또는 폴더가 있습니다.\n{}",
+                destination_path.display()
+            ));
+        }
+    }
+
+    let mut moved: Vec<(&Path, &Path)> = Vec::with_capacity(pairs.len());
+    for (source_path, destination_path) in pairs {
+        if let Err(err) = move_without_overwrite(source_path, destination_path) {
+            for (orig_src, orig_dst) in moved.into_iter().rev() {
+                let _ = move_without_overwrite(orig_dst, orig_src);
+            }
+            return Err(err);
+        }
+        moved.push((source_path.as_path(), destination_path.as_path()));
+    }
     Ok(())
 }
 
@@ -430,12 +572,10 @@ mod tests {
         fs::write(&src_file, b"original").unwrap();
         fs::write(&dst_file, b"existing").unwrap();
 
-        // Collision blocks move without clobbering destination
         assert!(move_without_overwrite(&src_file, &dst_file).is_err());
         assert_eq!(fs::read(&src_file).unwrap(), b"original");
         assert_eq!(fs::read(&dst_file).unwrap(), b"existing");
 
-        // Clean move + undo roundtrip
         fs::remove_file(&dst_file).unwrap();
         move_without_overwrite(&src_file, &dst_file).unwrap();
         assert!(!src_file.exists());
@@ -444,5 +584,58 @@ mod tests {
         move_without_overwrite(&dst_file, &src_file).unwrap();
         assert!(src_file.exists());
         assert!(!dst_file.exists());
+    }
+
+    #[test]
+    fn live_photo_sidecars_badges_and_atomic_bundle_rollback() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        let main_heic = src.join("IMG_1234.HEIC");
+        let sc_mov = src.join("img_1234.mov");
+        let sc_aae = src.join("IMG_1234.AAE");
+        let solo_mov = src.join("CLIP_9999.MOV");
+        fs::write(&main_heic, b"heic").unwrap();
+        fs::write(&sc_mov, b"mov").unwrap();
+        fs::write(&sc_aae, b"aae").unwrap();
+        fs::write(&solo_mov, b"solo").unwrap();
+
+        // Standalone .MOV is never listed as a sortable photo
+        assert_eq!(list_photo_files(&src).unwrap(), vec!["IMG_1234.HEIC"]);
+
+        let sidecars = find_photo_sidecars(&src, "IMG_1234.HEIC");
+        assert_eq!(sidecars, vec!["IMG_1234.AAE", "img_1234.mov"]);
+        assert_eq!(format_photo_badge_tags("plain.jpg", &[]), "");
+        assert_eq!(format_photo_badge_tags("IMG_1234.HEIC", &sidecars), " [LIVE+AAE]");
+        assert_eq!(
+            format_photo_badge_tags("RAW_01.dng", &["raw_01.mov".to_string()]),
+            " [RAW · LIVE]"
+        );
+
+        let pairs = vec![
+            (main_heic.clone(), dst.join("IMG_1234.HEIC")),
+            (sc_mov.clone(), dst.join("img_1234.mov")),
+            (sc_aae.clone(), dst.join("IMG_1234.AAE")),
+        ];
+
+        // Sidecar collision aborts BEFORE moving the primary photo
+        fs::write(dst.join("img_1234.mov"), b"taken").unwrap();
+        assert!(move_bundle_without_overwrite(&pairs).is_err());
+        assert!(main_heic.exists());
+        assert!(!dst.join("IMG_1234.HEIC").exists());
+        fs::remove_file(dst.join("img_1234.mov")).unwrap();
+
+        // Clean bundle move + restore
+        move_bundle_without_overwrite(&pairs).unwrap();
+        assert!(!main_heic.exists());
+        assert!(!sc_mov.exists());
+        assert!(!sc_aae.exists());
+        assert!(dst.join("IMG_1234.HEIC").exists());
+        assert!(dst.join("img_1234.mov").exists());
+        assert!(dst.join("IMG_1234.AAE").exists());
+        assert!(solo_mov.exists());
     }
 }

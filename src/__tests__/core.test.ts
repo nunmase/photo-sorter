@@ -90,10 +90,10 @@ describe('ObjectUrlCache', () => {
   it('evicts oldest entries and revokes their object URLs cleanly', () => {
     const revoked: string[] = [];
     const cache = new ObjectUrlCache(2, (u) => revoked.push(u));
-    cache.set('a.jpg', { url: 'blob:1', width: 10, height: 10 });
-    cache.set('b.jpg', { url: 'blob:2', width: 20, height: 20 });
+    cache.set('a.jpg', { url: 'blob:1', width: 10, height: 10, badgeTags: '', sidecars: [] });
+    cache.set('b.jpg', { url: 'blob:2', width: 20, height: 20, badgeTags: '', sidecars: [] });
     cache.get('a.jpg'); // Touch a.jpg so b.jpg becomes LRU oldest
-    cache.set('c.jpg', { url: 'blob:3', width: 30, height: 30 });
+    cache.set('c.jpg', { url: 'blob:3', width: 30, height: 30, badgeTags: '', sidecars: [] });
     expect(cache.size).toBe(2);
     expect(revoked).toEqual(['blob:2']);
     cache.clear();

@@ -1,7 +1,8 @@
 use crate::cli::{clean_path_string, resolve_startup_source, StartupSource};
 use crate::fs_ops::{
-    apply_preset_subfolders, count_photos_in_folder, is_same_path, list_photo_files,
-    move_without_overwrite, parse_preset_folder_names, sort_photo_files,
+    apply_preset_subfolders, count_photos_in_folder, find_photo_sidecars, format_photo_badge_tags,
+    is_same_path, list_photo_files, move_bundle_without_overwrite, parse_preset_folder_names,
+    sort_photo_files,
 };
 use crate::image_ops::{get_taken_date_timestamp, PhotoCacheState, PhotoMetaResponse};
 use crate::settings::{
@@ -19,6 +20,8 @@ pub struct MoveRecord {
     pub dest_path: String,
     pub filename: String,
     pub dest_folder: String,
+    pub sidecars: Vec<(String, String)>,
+    pub sidecar_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,11 +165,20 @@ pub async fn get_photo_meta(
 ) -> Result<PhotoMetaResponse, String> {
     let cache = Arc::clone(&state.photo_cache);
     tokio::task::spawn_blocking(move || {
-        let rendered = cache.get_or_load(Path::new(&path))?;
+        let p = Path::new(&path);
+        let rendered = cache.get_or_load(p)?;
+        let filename = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let sidecars = p
+            .parent()
+            .map(|parent| find_photo_sidecars(parent, filename))
+            .unwrap_or_default();
+        let badge_tags = format_photo_badge_tags(filename, &sidecars);
         Ok(PhotoMetaResponse {
             width: rendered.width,
             height: rendered.height,
             mime: rendered.mime.clone(),
+            badge_tags,
+            sidecars,
         })
     })
     .await
@@ -203,12 +215,23 @@ pub async fn move_photo(
     state: State<'_, AppBackendState>,
 ) -> Result<MoveRecord, String> {
     let _guard = state.file_op_lock.lock().await;
-    let src_path = PathBuf::from(&source_folder).join(&filename);
-    let dst_path = PathBuf::from(&dest_folder).join(&filename);
-    let src_move = src_path.clone();
-    let dst_move = dst_path.clone();
+    let src_dir = PathBuf::from(&source_folder);
+    let dst_dir = PathBuf::from(&dest_folder);
+    let src_path = src_dir.join(&filename);
+    let dst_path = dst_dir.join(&filename);
 
-    tokio::task::spawn_blocking(move || move_without_overwrite(&src_move, &dst_move))
+    let sidecar_names = find_photo_sidecars(&src_dir, &filename);
+    let mut pairs = vec![(src_path.clone(), dst_path.clone())];
+    let mut sidecar_pairs = Vec::with_capacity(sidecar_names.len());
+    for sc in &sidecar_names {
+        let sc_src = src_dir.join(sc);
+        let sc_dst = dst_dir.join(sc);
+        pairs.push((sc_src.clone(), sc_dst.clone()));
+        sidecar_pairs.push((clean_path_string(&sc_src), clean_path_string(&sc_dst)));
+    }
+
+    let pairs_move = pairs;
+    tokio::task::spawn_blocking(move || move_bundle_without_overwrite(&pairs_move))
         .await
         .map_err(|e| format!("이동 작업 오류: {}", e))??;
 
@@ -217,6 +240,8 @@ pub async fn move_photo(
         dest_path: clean_path_string(&dst_path),
         filename,
         dest_folder,
+        sidecars: sidecar_pairs,
+        sidecar_names,
     };
     if let Ok(mut hist) = state.move_history.lock() {
         hist.push(record.clone());
@@ -250,14 +275,29 @@ pub async fn undo_move(state: State<'_, AppBackendState>) -> Result<MoveRecord, 
         ));
     }
 
-    tokio::task::spawn_blocking(move || move_without_overwrite(&dst_restore, &src_restore))
+    let mut reverse_pairs = vec![(dst_restore, src_restore)];
+    let mut restored_sidecars = Vec::new();
+    for (sc_src, sc_dst) in &last.sidecars {
+        let sc_dst_path = PathBuf::from(sc_dst);
+        let sc_src_path = PathBuf::from(sc_src);
+        if sc_dst_path.exists() {
+            if let Some(name) = sc_src_path.file_name().and_then(|n| n.to_str()) {
+                restored_sidecars.push(name.to_string());
+            }
+            reverse_pairs.push((sc_dst_path, sc_src_path));
+        }
+    }
+
+    tokio::task::spawn_blocking(move || move_bundle_without_overwrite(&reverse_pairs))
         .await
         .map_err(|e| format!("실행 취소 작업 오류: {}", e))??;
 
     if let Ok(mut hist) = state.move_history.lock() {
         hist.pop();
     }
-    Ok(last)
+    let mut returned = last;
+    returned.sidecar_names = restored_sidecars;
+    Ok(returned)
 }
 
 #[tauri::command]

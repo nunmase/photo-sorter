@@ -52,6 +52,8 @@ export interface CachedPhotoUrl {
   url: string;
   width: number;
   height: number;
+  badgeTags: string;
+  sidecars: string[];
 }
 
 export class ObjectUrlCache {

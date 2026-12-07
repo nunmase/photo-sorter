@@ -44,6 +44,8 @@ class PhotoSorterController {
   private photoList: string[] = [];
   private currentPhotoIndex = 0;
   private currentPhotoDimensions: [number, number] | null = null;
+  private currentPhotoBadgeTags = '';
+  private currentPhotoSidecars: string[] = [];
   private moveHistoryCount = 0;
   private lastMovedRecord: MoveRecord | null = null;
   private previousWorkspace: WorkspaceSnapshot | null = null;
@@ -433,14 +435,26 @@ class PhotoSorterController {
     }
   }
 
+  private formatSidecarSuffix(sidecars?: string[]): string {
+    if (!sidecars || sidecars.length === 0) return '';
+    const exts: string[] = [];
+    for (const name of sidecars) {
+      const dot = name.lastIndexOf('.');
+      const ext = dot >= 0 ? name.slice(dot + 1).toUpperCase() : '';
+      if (ext && !exts.includes(ext)) exts.push(ext);
+    }
+    return exts.length > 0 ? ` (+${exts.join(', ')})` : '';
+  }
+
   private renderPhotoMeta(): void {
     if (this.peekInfo) {
       const dims = this.peekInfo.dimensions ? `  ·  ${this.peekInfo.dimensions[0]}×${this.peekInfo.dimensions[1]}` : '';
+      const badgeTags = this.peekInfo.badgeTags || '';
       const prefix =
         this.peekInfo.mode === 'prev'
           ? `[직전 · ${this.peekInfo.folderLabel}]  ·  `
           : `[다음 · ${(this.peekInfo.index ?? 0) + 1} / ${this.photoList.length}]  ·  `;
-      const full = `${prefix}${this.peekInfo.name}${dims}`;
+      const full = `${prefix}${this.peekInfo.name}${badgeTags}${dims}`;
       this.el.photoMetaLabel.textContent = full;
       this.el.photoMetaLabel.title = full;
       this.el.photoMetaLabel.className = `photo-meta-label peek-${this.peekInfo.mode}`;
@@ -452,9 +466,13 @@ class PhotoSorterController {
       const dims = this.currentPhotoDimensions
         ? `  ·  ${this.currentPhotoDimensions[0]}×${this.currentPhotoDimensions[1]}`
         : '';
-      const full = `${this.currentPhotoIndex + 1} / ${this.photoList.length}  ·  ${filename}${dims}`;
+      const full = `${this.currentPhotoIndex + 1} / ${this.photoList.length}  ·  ${filename}${this.currentPhotoBadgeTags}${dims}`;
+      const tooltip =
+        this.currentPhotoSidecars.length > 0
+          ? `${full}  ·  동반 파일: ${this.currentPhotoSidecars.join(', ')}`
+          : full;
       this.el.photoMetaLabel.textContent = full;
-      this.el.photoMetaLabel.title = full;
+      this.el.photoMetaLabel.title = tooltip;
       this.el.photoMetaLabel.className = 'photo-meta-label';
     } else {
       this.el.photoMetaLabel.textContent = '사진 없음';
@@ -463,7 +481,7 @@ class PhotoSorterController {
     }
   }
 
-  private async loadPhotoUrl(path: string): Promise<{ url: string; width: number; height: number }> {
+  private async loadPhotoUrl(path: string) {
     const cached = this.urlCache.get(path);
     if (cached) return cached;
     const [meta, bytes] = await Promise.all([api.getPhotoMeta(path), api.getPhotoBytes(path)]);
@@ -475,7 +493,13 @@ class PhotoSorterController {
           : new Uint8Array(bytes).slice().buffer;
     const blob = new Blob([binary], { type: meta.mime || 'image/jpeg' });
     const url = URL.createObjectURL(blob);
-    const entry = { url, width: meta.width, height: meta.height };
+    const entry = {
+      url,
+      width: meta.width,
+      height: meta.height,
+      badgeTags: meta.badge_tags || '',
+      sidecars: meta.sidecars || [],
+    };
     this.urlCache.set(path, entry);
     return entry;
   }
@@ -505,6 +529,8 @@ class PhotoSorterController {
         const entry = await this.loadPhotoUrl(fullPath);
         if (token !== this.displayToken) return;
         this.currentPhotoDimensions = [entry.width, entry.height];
+        this.currentPhotoBadgeTags = entry.badgeTags;
+        this.currentPhotoSidecars = entry.sidecars;
         this.el.stageImg.src = entry.url;
         this.el.stageImg.classList.remove('hidden');
         this.el.emptyState.classList.add('hidden');
@@ -515,6 +541,8 @@ class PhotoSorterController {
         this.currentPhotoIndex += 1;
         if (this.currentPhotoIndex >= this.photoList.length) {
           this.currentPhotoDimensions = null;
+          this.currentPhotoBadgeTags = '';
+          this.currentPhotoSidecars = [];
           this.stateMachine.setSorting(false);
           this.showEmptyStage(!this.sourceFolder);
           this.renderChrome();
@@ -525,6 +553,8 @@ class PhotoSorterController {
     }
 
     this.currentPhotoDimensions = null;
+    this.currentPhotoBadgeTags = '';
+    this.currentPhotoSidecars = [];
     this.showEmptyStage(!this.sourceFolder);
     this.renderChrome();
   }
@@ -742,8 +772,9 @@ class PhotoSorterController {
       if (finished) {
         this.stateMachine.setSorting(false);
       }
+      const sidecarSuffix = this.formatSidecarSuffix(record.sidecar_names);
       await this.displayCurrentPhoto();
-      this.setFeedback(`이동됨: ${filename} → [${slot}] ${destName}`, 'ok');
+      this.setFeedback(`이동됨: ${filename}${sidecarSuffix} → [${slot}] ${destName}`, 'ok');
       if (finished) {
         await this.modals.openNotice('완료', '모든 사진이 분류되었습니다.');
       }
@@ -789,7 +820,8 @@ class PhotoSorterController {
       } else {
         this.renderChrome();
       }
-      this.setFeedback(`실행 취소됨: ${restored.filename} 복원`, 'info');
+      const sidecarSuffix = this.formatSidecarSuffix(restored.sidecar_names);
+      this.setFeedback(`실행 취소됨: ${restored.filename}${sidecarSuffix} 복원`, 'info');
     } catch (err) {
       this.stateMachine.endBusy();
       this.renderChrome();
@@ -839,6 +871,7 @@ class PhotoSorterController {
           mode: 'prev',
           path: last.dest_path,
           name: last.filename,
+          badgeTags: entry.badgeTags,
           dimensions: [entry.width, entry.height],
           folderLabel,
         };
@@ -869,6 +902,7 @@ class PhotoSorterController {
           mode: 'next',
           path: nextPath,
           name: nextName,
+          badgeTags: entry.badgeTags,
           dimensions: [entry.width, entry.height],
           index: idx,
         };

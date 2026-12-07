@@ -51,6 +51,7 @@ export interface MoveRecord {
   dest_path: string;
   filename: string;
   dest_folder: string;
+  sidecar_names?: string[];
 }
 
 export interface InitAppPayload {
@@ -71,6 +72,8 @@ export interface PhotoMetaResponse {
   width: number;
   height: number;
   mime: string;
+  badge_tags: string;
+  sidecars: string[];
 }
 
 export interface PresetApplyResult {
@@ -88,6 +91,7 @@ export interface PeekInfo {
   mode: PeekKind;
   path: string;
   name: string;
+  badgeTags?: string;
   dimensions: [number, number] | null;
   folderLabel?: string;
   index?: number;
