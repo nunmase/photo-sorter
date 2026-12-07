@@ -31,6 +31,8 @@ python -m venv .venv
 | [1.31](https://github.com/nunmase/photo-sorter/tree/v1.31) | 동명 파일 덮어쓰기 방지, 실행 취소 재시도 |
 | [1.4](https://github.com/nunmase/photo-sorter/tree/v1.4) | 실행 취소 단축키 즉시 저장·표기 수정, EXIF 사진 방향 미리보기 보정 |
 
+> [버전별 화면 변천사 (1.0~1.4)](docs/history/README.md) — 제작 시기(연월)와 예시 스크린샷 모음
+
 ## 테스트
 
 ```powershell
