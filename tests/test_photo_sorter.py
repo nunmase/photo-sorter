@@ -167,7 +167,7 @@ class ShortcutRegressionTests(unittest.TestCase):
         app.root.update()
 
         labels = {k: v.cget('text') for k, v in app.shortcut_key_labels.items()}
-        self.assertEqual(len(labels), 6)
+        self.assertEqual(len(labels), 7)
         for text in labels.values():
             self.assertEqual(text, '현재 단축키: 없음')
             self.assertNotIn('None', text)
@@ -1067,10 +1067,13 @@ class UiLayoutAndControlsTests(unittest.TestCase):
         with patch('photo_sorter.filedialog.askdirectory', return_value='') as mock_ask:
             app.select_source_folder()
         self.assertEqual(mock_ask.call_args.kwargs.get('title'), '원본 폴더 선택')
-        self.assertNotIn('initialdir', mock_ask.call_args.kwargs)
+        self.assertEqual(mock_ask.call_args.kwargs.get('initialdir'), str(self.source.parent))
 
         for empty_or_missing in ('', str(self.base / 'missing_dir')):
             app.source_folder = empty_or_missing
+            with patch('photo_sorter.filedialog.askdirectory', return_value='') as mock_ask:
+                app.select_source_folder()
+            self.assertNotIn('initialdir', mock_ask.call_args.kwargs)
             with patch('photo_sorter.filedialog.askdirectory', return_value='') as mock_ask:
                 app.select_destination_folder_slot(3)
             self.assertNotIn('initialdir', mock_ask.call_args.kwargs)
@@ -1164,3 +1167,379 @@ class UiLayoutAndControlsTests(unittest.TestCase):
         for btn in row_buttons:
             self.assertGreaterEqual(btn.winfo_x(), 0)
             self.assertLessEqual(btn.winfo_x() + btn.winfo_width(), popup_width)
+
+    def test_source_folder_reselect_starts_at_parent_and_clears_self_overlap(self):
+        dest_stage = self.base / '무대'
+        dest_keep = self.base / '인물'
+        dest_stage.mkdir()
+        dest_keep.mkdir()
+        Image.new('RGB', (40, 20), 'red').save(dest_stage / 'stage.jpg', format='JPEG')
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(dest_stage), 2: str(dest_keep)}
+        app.update_labels()
+        app.root.update()
+
+        with patch('photo_sorter.filedialog.askdirectory', return_value=str(dest_stage)) as mock_ask:
+            app.select_source_folder()
+        app.root.update()
+
+        self.assertEqual(mock_ask.call_args.kwargs.get('initialdir'), str(self.base))
+        self.assertEqual(app.source_folder, str(dest_stage))
+        self.assertNotIn(1, app.destination_folders)
+        self.assertEqual(app.destination_folders, {2: str(dest_keep)})
+        self.assertEqual(app.photo_list, ['stage.jpg'])
+        saved = json.loads(Path(app.get_settings_path()).read_text(encoding='utf-8'))
+        self.assertEqual(saved['source_folder'], str(dest_stage))
+        self.assertEqual(saved['destination_folders'], {'2': str(dest_keep)})
+
+    def test_folder_presets_dynamic_crud_persistence_and_apply_creates_or_reuses(self):
+        existing_stage = self.source / '무대'
+        existing_stage.mkdir()
+        kept_photo = existing_stage / 'already_here.jpg'
+        Image.new('RGB', (20, 20), 'blue').save(kept_photo, format='JPEG')
+        old_dest = self.base / '이전폴더'
+        old_dest.mkdir()
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {9: str(old_dest)}
+        app.update_labels()
+
+        # Initially 0 presets -> presets popup shows 0 Apply buttons
+        app.open_presets_popup()
+        preset_popup = app._preset_popup
+        preset_popup.geometry('580x280+-2000+-2000')
+        app.root.update()
+        self.assertEqual(len(app.folder_presets), 0)
+
+        def find_widgets(widget, cls):
+            found = []
+            for child in widget.winfo_children():
+                if isinstance(child, cls):
+                    found.append(child)
+                found.extend(find_widgets(child, cls))
+            return found
+
+        self.assertEqual(
+            [b for b in find_widgets(preset_popup, tk.Button) if b.cget('text') == '적용'],
+            [],
+        )
+
+        # Add preset via editor UI
+        add_btn = next(b for b in find_widgets(preset_popup, tk.Button) if b.cget('text') == '+ 프리셋 추가')
+        add_btn.invoke()
+        app.root.update()
+        editor = app._preset_editor_popup
+        editor.geometry('450x300+-2000+-2000')
+        app.root.update()
+
+        entry = next(w for w in find_widgets(editor, tk.Entry))
+        text_box = next(w for w in find_widgets(editor, tk.Text))
+        entry.insert(0, '행사 기본')
+        text_box.insert('1.0', '무대, 인물, 단체')
+        save_btn = next(b for b in find_widgets(editor, tk.Button) if b.cget('text') == '저장')
+        save_btn.invoke()
+        app.root.update()
+
+        self.assertEqual(len(app.folder_presets), 1)
+        self.assertEqual(app.folder_presets[0], {'name': '행사 기본', 'folders': ['무대', '인물', '단체']})
+
+        # Add 8 more -> reaches cap of 9 and disables + button
+        for idx in range(2, 10):
+            app.folder_presets.append({'name': f'프리셋{idx}', 'folders': [f'폴더{idx}']})
+        app.save_settings()
+        app._close_presets_popup(preset_popup, app.root)
+        app.root.update()
+
+        app.open_presets_popup()
+        preset_popup2 = app._preset_popup
+        preset_popup2.geometry('580x500+-2000+-2000')
+        app.root.update()
+        add_btn2 = next(b for b in find_widgets(preset_popup2, tk.Button) if b.cget('text') == '+ 프리셋 추가')
+        self.assertEqual(str(add_btn2.cget('state')), 'disabled')
+        self.assertEqual(
+            len([b for b in find_widgets(preset_popup2, tk.Button) if b.cget('text') == '적용']),
+            9,
+        )
+
+        # Press digit '1' on presets popup to apply preset 0 (reuses 무대, creates 인물 & 단체)
+        preset_popup2.focus_force()
+        app.root.update()
+        preset_popup2.event_generate('<KeyPress-1>', keysym='1')
+        app.root.update()
+
+        self.assertIsNone(app._preset_popup)
+        self.assertTrue((self.source / '무대').is_dir())
+        self.assertTrue(kept_photo.exists())
+        self.assertTrue((self.source / '인물').is_dir())
+        self.assertTrue((self.source / '단체').is_dir())
+        self.assertEqual(
+            app.destination_folders,
+            {
+                1: str(self.source / '무대'),
+                2: str(self.source / '인물'),
+                3: str(self.source / '단체'),
+            },
+        )
+        self.assertNotIn(9, app.destination_folders)
+
+        # File name collision aborts preset creation cleanly without changing destination_folders
+        (self.source / '충돌파일').write_text('not a dir', encoding='utf-8')
+        app.folder_presets.append({'name': 'dummy', 'folders': ['x']})  # should sanitize away beyond 9
+        app.folder_presets[1] = {'name': '충돌테스트', 'folders': ['정상새폴더', '충돌파일']}
+        app.save_settings()
+        self.assertFalse(app.apply_folder_preset(1))
+        self.assertEqual(
+            app.destination_folders,
+            {
+                1: str(self.source / '무대'),
+                2: str(self.source / '인물'),
+                3: str(self.source / '단체'),
+            },
+        )
+        self.close_root(app.root)
+
+        # Persistence across restart
+        restarted = self._new_app()
+        self.assertEqual(len(restarted.folder_presets), 9)
+        self.assertEqual(restarted.folder_presets[0], {'name': '행사 기본', 'folders': ['무대', '인물', '단체']})
+
+    def test_resort_keyboard_picker_confirm_modal_modes_and_workspace_restore(self):
+        dest_stage = self.base / '무대'
+        dest_person = self.base / '인물'
+        dest_extra = self.base / '기타'
+        for folder in (dest_stage, dest_person, dest_extra):
+            folder.mkdir()
+        root_photo = self.source / 'root_sample.jpg'
+        person_photo = dest_person / 'person_01.jpg'
+        stage_photo = dest_stage / 'stage_01.jpg'
+        Image.new('RGB', (40, 20), 'red').save(root_photo, format='JPEG')
+        Image.new('RGB', (40, 20), 'green').save(person_photo, format='JPEG')
+        Image.new('RGB', (40, 20), 'blue').save(stage_photo, format='JPEG')
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(dest_stage), 2: str(dest_person), 3: str(dest_extra)}
+        app.folder_presets = [{'name': '베스트 선별', 'folders': ['베스트', '보류']}]
+        app.load_photos()
+        app.update_labels()
+        app.root.update()
+
+        # Assign 'r' shortcut to resort_folder and activate sorting mode to verify modal digit isolation
+        app.set_shortcuts()
+        key_popup = self._get_popup(app.root)
+        app.wait_for_key(key_popup, 'resort_folder', app.shortcut_key_labels['resort_folder'])
+        app.capture_key(SimpleNamespace(keysym='r', char='r', widget=key_popup))
+        app._close_shortcuts_popup(key_popup)
+        app.root.update()
+
+        app.toggle_sorting_mode()
+        app.root.focus_force()
+        app.root.update()
+
+        # Press 'r' -> opens Re-sort Picker, press '2' -> opens Confirm Modal for [2] 인물
+        app.root.event_generate('<KeyPress-r>', keysym='r')
+        app.root.update()
+        picker = app._resort_popup
+        self.assertIsNotNone(picker)
+        picker.geometry('500x280+-2000+-2000')
+        picker.focus_force()
+        app.root.update()
+        picker.event_generate('<KeyPress-2>', keysym='2')
+        app.root.update()
+
+        self.assertIsNone(app._resort_popup)
+        confirm = app._resort_confirm_popup
+        self.assertIsNotNone(confirm)
+        confirm.geometry('540x320+-2000+-2000')
+        confirm.focus_force()
+        app.root.update()
+
+        # Navigate arrows + Esc cancels cleanly WITHOUT moving root_sample.jpg
+        self.assertEqual(app._resort_confirm_selected_index, 0)
+        confirm.event_generate('<KeyPress-Right>', keysym='Right')
+        app.root.update()
+        self.assertEqual(app._resort_confirm_selected_index, 1)
+        confirm.event_generate('<KeyPress-Escape>', keysym='Escape')
+        app.root.update()
+        self.assertIsNone(app._resort_confirm_popup)
+        self.assertTrue(root_photo.exists())
+        self.assertEqual(app.source_folder, str(self.source))
+
+        # Mode [1] 'keep': enter confirm via right-click handler, stay with arrows+Return -> clears [2] 인물, keeps [1] & [3]
+        app.on_destination_slot_right_click(2)
+        app.root.update()
+        confirm = app._resort_confirm_popup
+        confirm.geometry('540x320+-2000+-2000')
+        confirm.focus_force()
+        app.root.update()
+        confirm.event_generate('<KeyPress-Return>', keysym='Return')
+        app.root.update()
+
+        self.assertFalse(app.is_sorting_mode)
+        self.assertEqual(app.source_folder, str(dest_person))
+        self.assertEqual(app.photo_list, ['person_01.jpg'])
+        self.assertEqual(app.destination_folders, {1: str(dest_stage), 3: str(dest_extra)})
+        self.assertTrue(root_photo.exists())
+
+        # Recovery [0] via Re-sort Picker restores original workspace
+        app.open_resort_picker()
+        picker2 = app._resort_popup
+        picker2.geometry('500x300+-2000+-2000')
+        picker2.focus_force()
+        app.root.update()
+        picker2.event_generate('<KeyPress-0>', keysym='0')
+        app.root.update()
+        self.assertEqual(app.source_folder, str(self.source))
+        self.assertEqual(app.destination_folders, {1: str(dest_stage), 2: str(dest_person), 3: str(dest_extra)})
+
+        # Mode [2] 'reset_preset' (2-1): navigate Right once + space -> clears slots & opens presets popup -> press '1'
+        app.on_destination_slot_right_click(1)
+        app.root.update()
+        confirm2 = app._resort_confirm_popup
+        confirm2.geometry('540x320+-2000+-2000')
+        confirm2.focus_force()
+        app.root.update()
+        confirm2.event_generate('<KeyPress-Right>', keysym='Right')
+        confirm2.event_generate('<KeyPress-space>', keysym='space')
+        app.root.update()
+
+        self.assertEqual(app.source_folder, str(dest_stage))
+        self.assertEqual(app.destination_folders, {})
+        preset_sel = app._preset_popup
+        self.assertIsNotNone(preset_sel)
+        preset_sel.geometry('580x280+-2000+-2000')
+        preset_sel.focus_force()
+        app.root.update()
+        preset_sel.event_generate('<KeyPress-1>', keysym='1')
+        app.root.update()
+
+        self.assertTrue((dest_stage / '베스트').is_dir())
+        self.assertTrue((dest_stage / '보류').is_dir())
+        self.assertEqual(
+            app.destination_folders,
+            {1: str(dest_stage / '베스트'), 2: str(dest_stage / '보류')},
+        )
+
+        # Mode [3] 'reset_settings' (2-2): restore back first, then pick [1] with '3' -> clears slots & opens dest settings popup
+        app.restore_previous_workspace()
+        app.root.update()
+        app.on_destination_slot_right_click(1)
+        app.root.update()
+        confirm3 = app._resort_confirm_popup
+        confirm3.geometry('540x320+-2000+-2000')
+        confirm3.focus_force()
+        app.root.update()
+        confirm3.event_generate('<KeyPress-3>', keysym='3')
+        app.root.update()
+
+        self.assertEqual(app.source_folder, str(dest_stage))
+        self.assertEqual(app.destination_folders, {})
+        self.assertIsNotNone(app._dest_popup)
+        app._dest_popup.geometry('700x500+-2000+-2000')
+        app.root.update()
+
+    def test_middle_click_clear_and_reset_warning_modals_cancel_on_escape(self):
+        d1 = self.base / '무대'
+        d2 = self.base / '인물'
+        d1.mkdir()
+        d2.mkdir()
+        sample = self.source / 'sample.jpg'
+        Image.new('RGB', (40, 20), 'red').save(sample, format='JPEG')
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(d1), 2: str(d2)}
+        app.load_photos()
+        app.update_labels()
+        app.toggle_sorting_mode()
+        app.root.update()
+
+        # Middle-click slot 2 -> warning confirmation modal opens (default cancel); ESC cancels without clearing
+        app.on_destination_slot_middle_click(2)
+        app.root.update()
+        confirm = app._confirm_popup
+        self.assertIsNotNone(confirm)
+        self.assertEqual(app._confirm_selected_index, 0)
+        confirm.geometry('480x185+-2000+-2000')
+        confirm.focus_force()
+        app.root.update()
+        confirm.event_generate('<KeyPress-Escape>', keysym='Escape')
+        app.root.update()
+
+        self.assertIsNone(app._confirm_popup)
+        self.assertEqual(app.destination_folders, {1: str(d1), 2: str(d2)})
+        self.assertTrue(sample.exists())
+
+        # Middle-click slot 2 again -> Right moves selection to confirm, Return disconnects slot 2
+        app.on_destination_slot_middle_click(2)
+        app.root.update()
+        confirm2 = app._confirm_popup
+        confirm2.geometry('480x185+-2000+-2000')
+        confirm2.focus_force()
+        app.root.update()
+        confirm2.event_generate('<KeyPress-Right>', keysym='Right')
+        self.assertEqual(app._confirm_selected_index, 1)
+        confirm2.event_generate('<KeyPress-Return>', keysym='Return')
+        app.root.update()
+
+        self.assertIsNone(app._confirm_popup)
+        self.assertEqual(app.destination_folders, {1: str(d1)})
+        self.assertEqual(app.dest_slot_widgets[2]['name'].cget('text'), '미지정')
+        saved = json.loads(Path(app.get_settings_path()).read_text(encoding='utf-8'))
+        self.assertEqual(saved['destination_folders'], {'1': str(d1)})
+
+        # Middle-clicking empty slot 2 does not open modal
+        app.on_destination_slot_middle_click(2)
+        app.root.update()
+        self.assertIsNone(app._confirm_popup)
+        self.assertIn('비어', app.feedback_label.cget('text'))
+
+        # Destination popup '모든 분류 폴더 초기화' also supports ESC cancel and Right+Space confirm
+        app.select_specific_destination_folders()
+        dest_popup = app._dest_popup
+        dest_popup.geometry('700x500+-2000+-2000')
+        app.root.update()
+
+        def find_reset_btn(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, tk.Button) and child.cget('text') == '모든 분류 폴더 초기화':
+                    return child
+                nested = find_reset_btn(child)
+                if nested is not None:
+                    return nested
+            return None
+
+        reset_btn = find_reset_btn(dest_popup)
+        self.assertIsNotNone(reset_btn)
+        reset_btn.invoke()
+        app.root.update()
+        reset_confirm = app._confirm_popup
+        self.assertIsNotNone(reset_confirm)
+        reset_confirm.geometry('480x185+-2000+-2000')
+        reset_confirm.focus_force()
+        app.root.update()
+        reset_confirm.event_generate('<KeyPress-Escape>', keysym='Escape')
+        app.root.update()
+
+        self.assertIsNone(app._confirm_popup)
+        self.assertEqual(app.destination_folders, {1: str(d1)})
+        self.assertTrue(dest_popup.winfo_exists())
+
+        reset_btn.invoke()
+        app.root.update()
+        reset_confirm2 = app._confirm_popup
+        reset_confirm2.geometry('480x185+-2000+-2000')
+        reset_confirm2.focus_force()
+        app.root.update()
+        reset_confirm2.event_generate('<KeyPress-Right>', keysym='Right')
+        reset_confirm2.event_generate('<KeyPress-space>', keysym='space')
+        app.root.update()
+
+        self.assertEqual(app.destination_folders, {})
+        self.assertFalse(app.is_sorting_mode)
+        self.assertEqual(app._dest_folder_labels[0].cget('text'), '분류 폴더 1: 선택되지 않음')
+        saved2 = json.loads(Path(app.get_settings_path()).read_text(encoding='utf-8'))
+        self.assertEqual(saved2['destination_folders'], {})

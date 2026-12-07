@@ -148,6 +148,14 @@ class _HoverTooltip:
 
 
 class PhotoSorterApp:
+    SUPPORTED_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.webp')
+    MAX_PRESETS = 9
+    INVALID_FOLDER_CHARS = frozenset('<>:"/\\|?*')
+    WINDOWS_RESERVED_NAMES = frozenset({
+        'CON', 'PRN', 'AUX', 'NUL',
+        *(f'COM{i}' for i in range(1, 10)),
+        *(f'LPT{i}' for i in range(1, 10)),
+    })
     RESERVED_CLASSIFICATION_KEYS = frozenset(
         {str(n) for n in range(1, 10)} | {f'KP_{n}' for n in range(1, 10)}
     )
@@ -227,7 +235,7 @@ class PhotoSorterApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("사진 분류 프로그램 1.52")
+        self.root.title("사진 분류 프로그램 1.53")
         screen_w = max(640, self.root.winfo_screenwidth())
         screen_h = max(480, self.root.winfo_screenheight())
         init_w = min(1080, max(640, screen_w - 80))
@@ -247,6 +255,8 @@ class PhotoSorterApp:
 
         self.source_folder = ""
         self.destination_folders = {}
+        self.folder_presets = []
+        self._previous_workspace_state = None
         self.photo_list = []
         self.current_photo_index = 0  # 현재 사진 인덱스
         self.current_photo_dimensions = None
@@ -262,6 +272,7 @@ class PhotoSorterApp:
             'select_source_folder': None,
             'select_all_destination_folders': None,
             'select_specific_destination_folders': None,
+            'resort_folder': None,
             'set_shortcuts': None,
             'toggle_sorting_mode': None,
             'undo_move': None  # 실행 취소 단축키 추가
@@ -270,6 +281,7 @@ class PhotoSorterApp:
             'select_source_folder': self.select_source_folder,
             'select_all_destination_folders': self.select_all_destination_folders,
             'select_specific_destination_folders': self.select_specific_destination_folders,
+            'resort_folder': self.open_resort_picker,
             'set_shortcuts': self.set_shortcuts,
             'toggle_sorting_mode': self.toggle_sorting_mode,
             'undo_move': self.undo_move  # 실행 취소 함수 매핑
@@ -281,6 +293,11 @@ class PhotoSorterApp:
         self._dest_popup = None
         self._dest_folder_labels = None
         self._dest_batch_button = None
+        self._preset_popup = None
+        self._preset_editor_popup = None
+        self._resort_popup = None
+        self._resort_confirm_popup = None
+        self._confirm_popup = None
         self.prompt_label = None
         self.dest_slot_widgets = {}
         self.last_feedback = (
@@ -342,11 +359,83 @@ class PhotoSorterApp:
         settings = {
             'source_folder': self.source_folder,
             'destination_folders': self.destination_folders,
+            'folder_presets': self.folder_presets,
             'shortcuts': self.shortcuts,
             'selected_sort_option': self.selected_sort_option.get()
         }
         with open(self.get_settings_path(), 'w', encoding='utf-8') as f:
             json.dump(settings, f, ensure_ascii=False, indent=4)
+
+    def _validate_folder_name(self, raw_name):
+        if not isinstance(raw_name, str):
+            return None, "폴더 이름은 문자열이어야 합니다."
+        clean = raw_name.strip()
+        if not clean:
+            return None, "폴더 이름이 비어 있습니다."
+        if clean in ('.', '..'):
+            return None, f"사용할 수 없는 폴더 이름입니다: {clean}"
+        if clean.endswith('.') or clean.endswith(' '):
+            return None, f"폴더 이름 끝에는 마침표나 공백을 쓸 수 없습니다: {clean}"
+        if any(ord(ch) < 32 or ch in self.INVALID_FOLDER_CHARS for ch in clean):
+            return None, f"폴더 이름에 사용할 수 없는 문자가 있습니다: {clean}"
+        base_upper = clean.split('.')[0].upper()
+        if clean.upper() in self.WINDOWS_RESERVED_NAMES or base_upper in self.WINDOWS_RESERVED_NAMES:
+            return None, f"Windows 예약 이름은 사용할 수 없습니다: {clean}"
+        return clean, None
+
+    def _parse_preset_folder_names(self, raw_text):
+        tokens = []
+        for line in raw_text.replace('\r\n', '\n').split('\n'):
+            for part in line.split(','):
+                if part.strip():
+                    tokens.append(part.strip())
+        if not tokens:
+            return [], "하위 폴더 이름을 1개 이상 입력하세요."
+        cleaned = []
+        seen = set()
+        for token in tokens:
+            name, error = self._validate_folder_name(token)
+            if error:
+                return [], error
+            norm = os.path.normcase(name)
+            if norm in seen:
+                return [], f"중복된 폴더 이름이 있습니다: {name}"
+            seen.add(norm)
+            cleaned.append(name)
+        if len(cleaned) > 9:
+            return [], "하위 폴더는 최대 9개까지 지정할 수 있습니다."
+        return cleaned, None
+
+    def _sanitize_folder_presets(self, raw_presets):
+        if not isinstance(raw_presets, list):
+            return []
+        sanitized = []
+        for entry in raw_presets:
+            if len(sanitized) >= self.MAX_PRESETS:
+                break
+            if not isinstance(entry, dict):
+                continue
+            preset_name = str(entry.get('name', '')).strip()
+            raw_folders = entry.get('folders')
+            if not preset_name or not isinstance(raw_folders, list):
+                continue
+            valid_folders = []
+            seen = set()
+            for item in raw_folders:
+                clean_name, err = self._validate_folder_name(item)
+                if err:
+                    valid_folders = []
+                    break
+                norm = os.path.normcase(clean_name)
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                valid_folders.append(clean_name)
+                if len(valid_folders) >= 9:
+                    break
+            if valid_folders:
+                sanitized.append({'name': preset_name, 'folders': valid_folders})
+        return sanitized
 
     def load_settings(self):
         settings_path = self.get_settings_path()
@@ -362,6 +451,7 @@ class PhotoSorterApp:
                 self.destination_folders = {int(k): v for k, v in settings.get('destination_folders', {}).items()}
                 # 분류 폴더 존재 여부 확인
                 self.destination_folders = {k: v for k, v in self.destination_folders.items() if os.path.exists(v)}
+                self.folder_presets = self._sanitize_folder_presets(settings.get('folder_presets'))
 
                 self._clear_bound_shortcuts()
                 merged_shortcuts = self._default_shortcuts()
@@ -859,6 +949,8 @@ class PhotoSorterApp:
 
             for widget in (card, keycap, name_label):
                 widget.bind('<Button-1>', lambda _e, num=slot_num: self.on_destination_slot_click(num))
+                widget.bind('<Button-2>', lambda _e, num=slot_num: self.on_destination_slot_middle_click(num))
+                widget.bind('<Button-3>', lambda _e, num=slot_num: self.on_destination_slot_right_click(num))
                 widget.bind('<Enter>', on_slot_enter)
                 widget.bind('<Leave>', on_slot_leave)
 
@@ -923,7 +1015,7 @@ class PhotoSorterApp:
         folder_path = self.destination_folders.get(folder_number)
         if folder_path:
             folder_name = os.path.basename(os.path.normpath(folder_path)) or folder_path
-            return f"[{folder_number}] {folder_name}\n{folder_path}"
+            return f"[{folder_number}] {folder_name}\n{folder_path}\n(우클릭: 재분류 · 휠클릭: 연결 해제)"
         return f"[{folder_number}] 미지정 · 클릭하여 분류 폴더 연결"
 
     def _relayout_toolbar(self, avail_w=None):
@@ -1171,22 +1263,103 @@ class PhotoSorterApp:
         self._update_shortcut_hints()
         self._update_photo_meta()
 
+    def on_destination_slot_middle_click(self, folder_number):
+        if folder_number not in self.destination_folders:
+            self._set_feedback(f"분류 폴더 [{folder_number}]은(는) 이미 비어 있습니다", 'secondary')
+            return
+        folder_path = self.destination_folders[folder_number]
+        folder_name = os.path.basename(os.path.normpath(folder_path)) or folder_path
+
+        def do_disconnect():
+            if folder_number not in self.destination_folders:
+                return
+            self.destination_folders.pop(folder_number, None)
+            if not self.destination_folders and self.is_sorting_mode:
+                self.is_sorting_mode = False
+                self.update_sort_button()
+            self._refresh_dest_popup_labels()
+            self.update_labels()
+            self.save_settings()
+            self._set_feedback(f"분류 폴더 [{folder_number}] 연결을 해제했습니다", 'info')
+
+        self._open_warning_confirm_modal(
+            title="분류 폴더 연결 해제",
+            message=f"[{folder_number}] {folder_name} 분류 폴더 연결을 해제할까요?\n(실제 폴더나 사진 파일은 삭제되지 않습니다.)",
+            confirm_text="연결 해제",
+            on_confirm=do_disconnect,
+            parent=self.root,
+        )
+
+    def on_destination_slot_right_click(self, folder_number):
+        if folder_number not in self.destination_folders:
+            self._set_feedback("연결된 분류 폴더 카드에서 우클릭하면 재분류할 수 있습니다", 'info')
+            return
+        self.open_resort_confirm_modal(folder_number)
+
+    def _get_source_initialdir(self):
+        if self.source_folder and os.path.isdir(self.source_folder):
+            parent_dir = os.path.dirname(os.path.normpath(self.source_folder))
+            if parent_dir and os.path.isdir(parent_dir):
+                return parent_dir
+            return self.source_folder
+        return None
+
+    def _clear_destination_overlaps_with_source(self, source_path):
+        try:
+            norm_source = os.path.normcase(os.path.realpath(source_path))
+        except OSError:
+            norm_source = os.path.normcase(os.path.abspath(source_path))
+        cleared = []
+        for slot_num in list(self.destination_folders):
+            dest_path = self.destination_folders[slot_num]
+            try:
+                norm_dest = os.path.normcase(os.path.realpath(dest_path))
+            except OSError:
+                norm_dest = os.path.normcase(os.path.abspath(dest_path))
+            if norm_dest == norm_source:
+                del self.destination_folders[slot_num]
+                cleared.append(slot_num)
+        return sorted(cleared)
+
     def select_source_folder(self):
-        folder = filedialog.askdirectory(title="원본 폴더 선택")
+        options = {'title': "원본 폴더 선택"}
+        initialdir = self._get_source_initialdir()
+        if initialdir:
+            options['initialdir'] = initialdir
+        folder = filedialog.askdirectory(**options)
         if folder:
+            if self.is_sorting_mode:
+                self.is_sorting_mode = False
+                self.update_sort_button()
             self.source_folder = folder
+            cleared_slots = self._clear_destination_overlaps_with_source(folder)
             self.load_photos()
             self.update_labels()  # 레이블 업데이트
+            self.save_settings()
+            if cleared_slots:
+                joined = ', '.join(str(s) for s in cleared_slots)
+                self._set_feedback(f"새 원본 폴더와 겹치는 분류 폴더 [{joined}] 연결을 해제했습니다", 'info')
 
-    def load_photos(self):
-        # 지원하는 이미지 파일 확장자 정의
-        supported_extensions = ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.webp')
+    def _count_photos_in_folder(self, folder_path):
+        if not folder_path or not os.path.isdir(folder_path):
+            return 0
+        try:
+            return sum(
+                1 for f in os.listdir(folder_path)
+                if os.path.isfile(os.path.join(folder_path, f))
+                and not f.startswith('.')
+                and f.lower().endswith(self.SUPPORTED_EXTENSIONS)
+            )
+        except OSError:
+            return 0
+
+    def load_photos(self, notify_empty=True):
         # 원본 폴더에서 이미지 파일 리스트 로드
         photo_files = [
             f for f in os.listdir(self.source_folder)
             if os.path.isfile(os.path.join(self.source_folder, f))
             and not f.startswith('.')
-            and f.lower().endswith(supported_extensions)
+            and f.lower().endswith(self.SUPPORTED_EXTENSIONS)
         ]
 
         # 정렬 옵션에 따라 정렬
@@ -1215,7 +1388,8 @@ class PhotoSorterApp:
         else:
             self.display_photo()
             self._set_feedback("선택한 원본 폴더에 사진이 없습니다", 'secondary')
-            messagebox.showinfo("사진이 없습니다", "선택한 원본 폴더에 사진이 없습니다.")
+            if notify_empty:
+                messagebox.showinfo("사진이 없습니다", "선택한 원본 폴더에 사진이 없습니다.")
 
     def get_taken_date_safe(self, photo_path):
         date_str = get_taken_date(photo_path)
@@ -1423,14 +1597,31 @@ class PhotoSorterApp:
         popup.protocol("WM_DELETE_WINDOW", lambda: self._close_destination_popup(popup))
         popup.columnconfigure(1, weight=1)
 
+        header_frame = tk.Frame(popup, bg=self.THEME['bg_chrome'])
+        header_frame.grid(row=0, column=0, columnspan=4, sticky='ew', padx=14, pady=(12, 8))
+
         tk.Label(
-            popup,
+            header_frame,
             text="1~9번 숫자 키에 연결할 분류 폴더를 선택하거나 비우세요.",
             bg=self.THEME['bg_chrome'],
             fg=self.THEME['text_secondary'],
             font=self.FONTS['ui'],
             anchor='w',
-        ).grid(row=0, column=0, columnspan=4, sticky='w', padx=14, pady=(12, 8))
+        ).pack(side=tk.LEFT)
+
+        if self._previous_workspace_state and os.path.isdir(self._previous_workspace_state.get('source_folder', '')):
+            def _restore_and_refresh():
+                if self.restore_previous_workspace():
+                    self._refresh_dest_popup_labels()
+
+            restore_btn = self._make_button(
+                header_frame,
+                "직전 폴더로 복귀",
+                _restore_and_refresh,
+                padx=8,
+                pady=2,
+            )
+            restore_btn.pack(side=tk.RIGHT)
 
         folder_labels = []  # 폴더 레이블들을 저장할 리스트
 
@@ -1481,11 +1672,20 @@ class PhotoSorterApp:
         footer_frame = tk.Frame(popup, bg=self.THEME['bg_chrome'])
         footer_frame.grid(row=11, column=0, columnspan=4, sticky='ew', padx=14, pady=(10, 12))
 
+        preset_button = self._make_button(
+            footer_frame,
+            "프리셋",
+            lambda: self.open_presets_popup(parent=popup, select_mode=False),
+            padx=10,
+            pady=5,
+        )
+        preset_button.pack(side=tk.LEFT, padx=(0, 8))
+
         batch_button = self._make_button(
             footer_frame,
             self._format_button_with_shortcut("순서대로 일괄 선택", 'select_all_destination_folders'),
             lambda: self.select_all_destination_folders(folder_labels, parent=popup),
-            padx=12,
+            padx=10,
             pady=5,
         )
         batch_button.pack(side=tk.LEFT, padx=(0, 8))
@@ -1495,7 +1695,7 @@ class PhotoSorterApp:
             "모든 분류 폴더 초기화",
             lambda: self.reset_destination_folders(folder_labels),
             variant='danger',
-            padx=12,
+            padx=10,
             pady=5,
         )
         reset_button.pack(side=tk.LEFT)
@@ -1504,7 +1704,7 @@ class PhotoSorterApp:
             footer_frame,
             "닫기",
             lambda: self._close_destination_popup(popup),
-            padx=12,
+            padx=10,
             pady=5,
         )
         close_button.pack(side=tk.RIGHT)
@@ -1512,12 +1712,160 @@ class PhotoSorterApp:
         self._dest_popup = popup
         self._dest_folder_labels = folder_labels
         self._dest_batch_button = batch_button
-        self._fit_popup_geometry(popup, min_w=520, min_h=460, pref_w=680)
+        self._fit_popup_geometry(popup, min_w=560, min_h=460, pref_w=700)
         self._refresh_dest_popup_labels()
         popup.bind("<Configure>", lambda e, p=popup: self._on_dest_popup_configure(e, p))
 
+    def _close_confirm_popup(self, popup, parent=None):
+        if self._confirm_popup is popup:
+            self._confirm_popup = None
+        if popup.winfo_exists():
+            popup.destroy()
+        self._restore_modal_parent(parent)
+
+    def _open_warning_confirm_modal(
+        self,
+        title,
+        message,
+        confirm_text,
+        on_confirm,
+        cancel_text="취소",
+        parent=None,
+    ):
+        if self._confirm_popup is not None and self._confirm_popup.winfo_exists():
+            self._confirm_popup.lift()
+            self._confirm_popup.focus_set()
+            return
+
+        owner = parent if (parent is not None and parent.winfo_exists()) else self.root
+        popup = Toplevel(owner)
+        popup.title(title)
+        popup.configure(bg=self.THEME['bg_chrome'])
+        popup.transient(owner)
+        popup.grab_set()
+        popup.columnconfigure(0, weight=1)
+        self._confirm_popup = popup
+        self._confirm_selected_index = 0
+
+        cancel_modal = lambda: self._close_confirm_popup(popup, owner)
+        popup.protocol("WM_DELETE_WINDOW", cancel_modal)
+
+        header = tk.Frame(popup, bg=self.THEME['bg_chrome'])
+        header.grid(row=0, column=0, sticky='ew', padx=16, pady=(14, 6))
+        tk.Label(
+            header,
+            text="경고",
+            bg=self.THEME['badge_active_bg'],
+            fg=self.THEME['badge_active_fg'],
+            font=self.FONTS['ui_bold'],
+            padx=8,
+            pady=2,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Label(
+            header,
+            text=title,
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['text_primary'],
+            font=self.FONTS['empty_title'],
+            anchor='w',
+        ).pack(side=tk.LEFT)
+
+        tk.Label(
+            popup,
+            text=message,
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['text_secondary'],
+            font=self.FONTS['ui'],
+            anchor='w',
+            justify=tk.LEFT,
+            wraplength=420,
+        ).grid(row=1, column=0, sticky='ew', padx=16, pady=(2, 12))
+
+        tk.Frame(popup, bg=self.THEME['border_subtle'], height=1).grid(
+            row=2, column=0, sticky='ew', padx=16
+        )
+
+        footer = tk.Frame(popup, bg=self.THEME['bg_chrome'])
+        footer.grid(row=3, column=0, sticky='ew', padx=16, pady=(10, 14))
+        tk.Label(
+            footer,
+            text="←/→ 선택 · Enter/Space 확인 · Esc 취소",
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['text_muted'],
+            font=self.FONTS['meta'],
+            anchor='w',
+        ).pack(side=tk.LEFT)
+
+        def confirm_modal():
+            cancel_modal()
+            on_confirm()
+
+        confirm_btn = self._make_button(
+            footer,
+            confirm_text,
+            confirm_modal,
+            variant='danger',
+            padx=12,
+            pady=5,
+        )
+        confirm_btn.pack(side=tk.RIGHT)
+
+        cancel_btn = self._make_button(
+            footer,
+            cancel_text,
+            cancel_modal,
+            padx=12,
+            pady=5,
+        )
+        cancel_btn.pack(side=tk.RIGHT, padx=(0, 8))
+        self._confirm_buttons = (cancel_btn, confirm_btn)
+
+        def update_focus_ring():
+            specs = ((cancel_btn, 'secondary'), (confirm_btn, 'danger'))
+            for idx, (btn, variant) in enumerate(specs):
+                if not btn.winfo_exists():
+                    continue
+                if idx == self._confirm_selected_index:
+                    btn.config(
+                        highlightthickness=2,
+                        highlightbackground=self.THEME['text_primary'],
+                        highlightcolor=self.THEME['text_primary'],
+                    )
+                else:
+                    default_border = self._button_palette(variant)[3]
+                    btn.config(
+                        highlightthickness=1,
+                        highlightbackground=default_border,
+                        highlightcolor=default_border,
+                    )
+
+        def on_key(event):
+            key_sym = getattr(event, 'keysym', '')
+            if key_sym == 'Escape':
+                cancel_modal()
+                return "break"
+            if key_sym in ('Left', 'Right', 'Up', 'Down', 'Tab', 'ISO_Left_Tab'):
+                self._confirm_selected_index = 1 - self._confirm_selected_index
+                update_focus_ring()
+                return "break"
+            if key_sym in ('Return', 'KP_Enter', 'space'):
+                if self._confirm_selected_index == 1:
+                    confirm_modal()
+                else:
+                    cancel_modal()
+                return "break"
+            return "break"
+
+        update_focus_ring()
+        popup.bind("<KeyPress>", on_key)
+        self._fit_popup_geometry(popup, min_w=440, min_h=175, pref_w=480)
+        popup.focus_set()
+
     def clear_specific_folder(self, folder_number, folder_label):
         self.destination_folders.pop(folder_number, None)
+        if not self.destination_folders and self.is_sorting_mode:
+            self.is_sorting_mode = False
+            self.update_sort_button()
         if self._dest_popup is not None and self._dest_popup.winfo_exists():
             self._refresh_dest_popup_labels()
         elif folder_label is not None and folder_label.winfo_exists():
@@ -1530,13 +1878,17 @@ class PhotoSorterApp:
         self._set_feedback(f"분류 폴더 [{folder_number}] 연결을 비웠습니다", 'info')
 
     def reset_destination_folders(self, folder_labels):
-        ask_kwargs = {'icon': 'warning'}
-        if self._dest_popup is not None and self._dest_popup.winfo_exists():
-            ask_kwargs['parent'] = self._dest_popup
-        result = messagebox.askquestion("분류 폴더 초기화", "모든 분류 폴더를 초기화하시겠습니까?", **ask_kwargs)
-        if result == 'yes':
+        parent_win = (
+            self._dest_popup
+            if (self._dest_popup is not None and self._dest_popup.winfo_exists())
+            else self.root
+        )
+
+        def do_reset():
             self.destination_folders.clear()
-            # 폴더 레이블 업데이트
+            if self.is_sorting_mode:
+                self.is_sorting_mode = False
+                self.update_sort_button()
             if self._dest_popup is not None and self._dest_popup.winfo_exists():
                 self._refresh_dest_popup_labels()
             else:
@@ -1546,12 +1898,17 @@ class PhotoSorterApp:
                             text=f"분류 폴더 {i}: 선택되지 않음",
                             fg=self.THEME['text_muted'],
                         )
-            self.update_labels()  # 메인 윈도우의 레이블 업데이트
-            self.save_settings()  # 설정 저장
+            self.update_labels()
+            self.save_settings()
             self._set_feedback("모든 분류 폴더를 초기화했습니다", 'info')
-        if self._dest_popup is not None and self._dest_popup.winfo_exists():
-            self._dest_popup.lift()
-            self._dest_popup.focus_set()
+
+        self._open_warning_confirm_modal(
+            title="분류 폴더 초기화",
+            message="모든 분류 폴더 연결을 초기화하시겠습니까?\n(실제 폴더나 사진 파일은 삭제되지 않습니다.)",
+            confirm_text="초기화",
+            on_confirm=do_reset,
+            parent=parent_win,
+        )
 
     def update_specific_folder(self, folder_number, folder_label):
         parent = None
@@ -1577,6 +1934,988 @@ class PhotoSorterApp:
         if parent is not None and parent.winfo_exists():
             parent.lift()
             parent.focus_set()
+
+    def _restore_modal_parent(self, parent):
+        if parent is not None and parent is not self.root:
+            try:
+                if parent.winfo_exists():
+                    parent.lift()
+                    parent.grab_set()
+                    parent.focus_set()
+                    return
+            except tk.TclError:
+                pass
+        try:
+            if self.root.winfo_exists():
+                self.root.focus_set()
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _resolve_digit_from_event(event):
+        char = getattr(event, 'char', '')
+        if char and char.isascii() and char.isdigit():
+            return char
+        key_sym = getattr(event, 'keysym', '')
+        if len(key_sym) == 1 and key_sym.isdigit():
+            return key_sym
+        if key_sym.startswith('KP_') and len(key_sym) == 4 and key_sym[3].isdigit():
+            return key_sym[3]
+        keycode = getattr(event, 'keycode', None)
+        if isinstance(keycode, int):
+            if 48 <= keycode <= 57:
+                return chr(keycode)
+            if 96 <= keycode <= 105:
+                return chr(keycode - 48)
+        return None
+
+    def _has_active_modal(self):
+        for attr in (
+            '_confirm_popup',
+            '_preset_editor_popup',
+            '_preset_popup',
+            '_resort_confirm_popup',
+            '_resort_popup',
+        ):
+            win = getattr(self, attr, None)
+            if win is not None:
+                try:
+                    if win.winfo_exists():
+                        return True
+                except tk.TclError:
+                    pass
+        if self.waiting_for_key and self._shortcut_popup is not None:
+            try:
+                if self._shortcut_popup.winfo_exists():
+                    return True
+            except tk.TclError:
+                pass
+        return False
+
+    def apply_folder_preset(self, preset_index, clear_existing=True, parent=None):
+        owner = parent if (parent is not None and parent.winfo_exists()) else self.root
+        msg_kwargs = {'parent': owner} if owner is not self.root else {}
+        if not self.source_folder or not os.path.isdir(self.source_folder):
+            messagebox.showwarning("원본 폴더 없음", "먼저 원본 폴더를 선택하세요.", **msg_kwargs)
+            return False
+        if not (0 <= preset_index < len(self.folder_presets)):
+            return False
+
+        preset = self.folder_presets[preset_index]
+        folders = list(preset.get('folders', []))[:9]
+        if not folders:
+            return False
+
+        targets = [os.path.join(self.source_folder, name) for name in folders]
+        for target_path in targets:
+            if os.path.lexists(target_path) and not os.path.isdir(target_path):
+                messagebox.showerror(
+                    "폴더 생성 불가",
+                    f"같은 이름의 파일이 있어 하위 폴더를 만들 수 없습니다.\n{target_path}",
+                    **msg_kwargs,
+                )
+                return False
+
+        created_count = 0
+        reused_count = 0
+        for target_path in targets:
+            if os.path.isdir(target_path):
+                reused_count += 1
+            else:
+                try:
+                    os.makedirs(target_path, exist_ok=True)
+                    created_count += 1
+                except OSError as error:
+                    messagebox.showerror("폴더 생성 오류", str(error), **msg_kwargs)
+                    return False
+
+        if self.is_sorting_mode:
+            self.is_sorting_mode = False
+            self.update_sort_button()
+
+        if clear_existing:
+            self.destination_folders.clear()
+        for slot_num, target_path in enumerate(targets, start=1):
+            self.destination_folders[slot_num] = target_path
+
+        self._refresh_dest_popup_labels()
+        self.update_labels()
+        self.save_settings()
+        self._set_feedback(
+            f"프리셋 '{preset['name']}' 적용됨 (생성 {created_count}개 · 기존 연결 {reused_count}개)",
+            'info',
+        )
+        return True
+
+    def _close_presets_popup(self, popup, parent=None):
+        if self._preset_popup is popup:
+            self._preset_popup = None
+        if popup.winfo_exists():
+            popup.destroy()
+        self._restore_modal_parent(parent)
+
+    def _close_preset_editor_popup(self, editor, parent=None):
+        if self._preset_editor_popup is editor:
+            self._preset_editor_popup = None
+        if editor.winfo_exists():
+            editor.destroy()
+        self._restore_modal_parent(parent)
+
+    def _open_preset_editor(self, parent=None, preset_index=None, on_saved=None):
+        if self._preset_editor_popup is not None and self._preset_editor_popup.winfo_exists():
+            self._preset_editor_popup.lift()
+            self._preset_editor_popup.focus_set()
+            return
+        is_edit = preset_index is not None and 0 <= preset_index < len(self.folder_presets)
+        if not is_edit and len(self.folder_presets) >= self.MAX_PRESETS:
+            msg_kwargs = {'parent': parent} if (parent is not None and parent.winfo_exists()) else {}
+            messagebox.showwarning("프리셋 한도", f"프리셋은 최대 {self.MAX_PRESETS}개까지 저장할 수 있습니다.", **msg_kwargs)
+            return
+
+        owner = parent if (parent is not None and parent.winfo_exists()) else self.root
+        editor = Toplevel(owner)
+        editor.title("프리셋 편집" if is_edit else "새 프리셋 추가")
+        editor.configure(bg=self.THEME['bg_chrome'])
+        editor.transient(owner)
+        editor.grab_set()
+        self._preset_editor_popup = editor
+
+        close_editor = lambda: self._close_preset_editor_popup(editor, owner)
+        editor.bind("<Escape>", lambda _e: (close_editor(), "break")[1])
+        editor.protocol("WM_DELETE_WINDOW", close_editor)
+        editor.columnconfigure(0, weight=1)
+
+        tk.Label(
+            editor,
+            text="프리셋 이름",
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['text_primary'],
+            font=self.FONTS['ui_bold'],
+            anchor='w',
+        ).grid(row=0, column=0, sticky='w', padx=14, pady=(12, 4))
+
+        name_var = tk.StringVar(value=self.folder_presets[preset_index]['name'] if is_edit else "")
+        name_entry = tk.Entry(
+            editor,
+            textvariable=name_var,
+            bg=self.THEME['bg_control'],
+            fg=self.THEME['text_primary'],
+            insertbackground=self.THEME['text_primary'],
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=self.THEME['border_control'],
+            highlightcolor=self.THEME['accent_solid'],
+            font=self.FONTS['ui'],
+        )
+        name_entry.grid(row=1, column=0, sticky='ew', padx=14, pady=(0, 10), ipady=4)
+
+        tk.Label(
+            editor,
+            text="하위 폴더 이름 (1~9개 · 쉼표(,) 또는 줄바꿈 구분)",
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['text_primary'],
+            font=self.FONTS['ui_bold'],
+            anchor='w',
+        ).grid(row=2, column=0, sticky='w', padx=14, pady=(0, 4))
+
+        folders_text = tk.Text(
+            editor,
+            height=4,
+            bg=self.THEME['bg_control'],
+            fg=self.THEME['text_primary'],
+            insertbackground=self.THEME['text_primary'],
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=self.THEME['border_control'],
+            highlightcolor=self.THEME['accent_solid'],
+            font=self.FONTS['ui'],
+            padx=6,
+            pady=6,
+            wrap=tk.WORD,
+        )
+        folders_text.grid(row=3, column=0, sticky='nsew', padx=14, pady=(0, 6))
+        if is_edit:
+            folders_text.insert('1.0', ', '.join(self.folder_presets[preset_index]['folders']))
+
+        preview_label = tk.Label(
+            editor,
+            text="",
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['status_info'],
+            font=self.FONTS['meta'],
+            anchor='w',
+            justify=tk.LEFT,
+            wraplength=410,
+        )
+        preview_label.grid(row=4, column=0, sticky='ew', padx=14, pady=(0, 10))
+
+        def update_preview(_e=None):
+            raw = folders_text.get('1.0', 'end-1c')
+            parsed, err = self._parse_preset_folder_names(raw)
+            if err:
+                preview_label.config(text=err, fg=self.THEME['status_err'])
+            else:
+                mapped = '  ·  '.join(f"[{i}] {name}" for i, name in enumerate(parsed, start=1))
+                preview_label.config(text=f"{len(parsed)}개 연결 미리보기: {mapped}", fg=self.THEME['status_info'])
+
+        folders_text.bind('<KeyRelease>', update_preview)
+        update_preview()
+
+        def save_preset():
+            preset_name = name_var.get().strip()
+            if not preset_name:
+                messagebox.showwarning("이름 필요", "프리셋 이름을 입력하세요.", parent=editor)
+                name_entry.focus_set()
+                return
+            parsed, err = self._parse_preset_folder_names(folders_text.get('1.0', 'end-1c'))
+            if err:
+                messagebox.showwarning("폴더 이름 확인", err, parent=editor)
+                folders_text.focus_set()
+                return
+            entry = {'name': preset_name, 'folders': parsed}
+            if is_edit:
+                self.folder_presets[preset_index] = entry
+            else:
+                if len(self.folder_presets) >= self.MAX_PRESETS:
+                    return
+                self.folder_presets.append(entry)
+            self.save_settings()
+            self._set_feedback(f"프리셋 '{preset_name}' 저장됨 ({len(parsed)}개 폴더)", 'info')
+            close_editor()
+            if on_saved is not None:
+                on_saved()
+
+        btn_row = tk.Frame(editor, bg=self.THEME['bg_chrome'])
+        btn_row.grid(row=5, column=0, sticky='ew', padx=14, pady=(4, 12))
+        self._make_button(btn_row, "취소", close_editor, padx=12, pady=5).pack(side=tk.RIGHT)
+        self._make_button(btn_row, "저장", save_preset, variant='primary', padx=14, pady=5).pack(side=tk.RIGHT, padx=(0, 8))
+
+        self._fit_popup_geometry(editor, min_w=420, min_h=280, pref_w=450)
+        name_entry.focus_set()
+
+    def open_presets_popup(self, parent=None, select_mode=False):
+        if self._preset_popup is not None and self._preset_popup.winfo_exists():
+            self._preset_popup.lift()
+            self._preset_popup.focus_set()
+            return
+
+        owner = parent if (parent is not None and parent.winfo_exists()) else self.root
+        popup = Toplevel(owner)
+        popup.title("하위 폴더 프리셋 선택" if select_mode else "하위 폴더 프리셋")
+        popup.configure(bg=self.THEME['bg_chrome'])
+        popup.transient(owner)
+        popup.grab_set()
+        popup.columnconfigure(0, weight=1)
+        self._preset_popup = popup
+
+        close_popup = lambda: self._close_presets_popup(popup, owner)
+        popup.protocol("WM_DELETE_WINDOW", close_popup)
+
+        header_label = tk.Label(
+            popup,
+            text="",
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['text_secondary'],
+            font=self.FONTS['ui'],
+            anchor='w',
+            justify=tk.LEFT,
+            wraplength=540,
+        )
+        header_label.grid(row=0, column=0, sticky='ew', padx=14, pady=(12, 8))
+
+        body_frame = tk.Frame(popup, bg=self.THEME['bg_chrome'])
+        body_frame.grid(row=1, column=0, sticky='nsew', padx=14)
+        body_frame.columnconfigure(0, weight=1)
+        popup.rowconfigure(1, weight=1)
+
+        tk.Frame(popup, bg=self.THEME['border_subtle'], height=1).grid(
+            row=2, column=0, sticky='ew', padx=14, pady=(10, 0)
+        )
+
+        footer = tk.Frame(popup, bg=self.THEME['bg_chrome'])
+        footer.grid(row=3, column=0, sticky='ew', padx=14, pady=(10, 12))
+
+        selected_idx = [0]
+        row_cards = []
+
+        def update_selection_highlight():
+            for idx, card_info in enumerate(row_cards):
+                active = idx == selected_idx[0]
+                bg = self.THEME['bg_slot_hover'] if active else self.THEME['bg_slot']
+                border = self.THEME['accent_solid'] if active else self.THEME['border_slot']
+                kbg = self.THEME['keycap_active_bg'] if active else self.THEME['keycap_bg']
+                kfg = self.THEME['text_on_accent'] if active else self.THEME['text_primary']
+                card_info['card'].config(bg=bg, highlightbackground=border, highlightcolor=border)
+                card_info['info'].config(bg=bg)
+                card_info['title'].config(bg=bg)
+                card_info['sub'].config(bg=bg)
+                card_info['keycap'].config(bg=kbg, fg=kfg)
+
+        def apply_at(idx):
+            if self.apply_folder_preset(idx, clear_existing=True, parent=popup):
+                close_popup()
+
+        def edit_at(idx):
+            self._open_preset_editor(popup, preset_index=idx, on_saved=rebuild)
+
+        def delete_at(idx):
+            if 0 <= idx < len(self.folder_presets):
+                preset_name = self.folder_presets[idx]['name']
+
+                def do_delete():
+                    if 0 <= idx < len(self.folder_presets) and self.folder_presets[idx]['name'] == preset_name:
+                        removed = self.folder_presets.pop(idx)
+                        self.save_settings()
+                        self._set_feedback(f"프리셋 '{removed['name']}' 삭제됨", 'info')
+                        rebuild()
+
+                self._open_warning_confirm_modal(
+                    title="프리셋 삭제",
+                    message=f"프리셋 '{preset_name}'을(를) 삭제하시겠습니까?",
+                    confirm_text="삭제",
+                    on_confirm=do_delete,
+                    parent=popup,
+                )
+
+        add_button = self._make_button(
+            footer,
+            "+ 프리셋 추가",
+            lambda: self._open_preset_editor(popup, on_saved=rebuild),
+            variant='primary',
+            padx=12,
+            pady=5,
+        )
+        add_button.pack(side=tk.LEFT)
+        close_button = self._make_button(footer, "닫기", close_popup, padx=12, pady=5)
+        close_button.pack(side=tk.RIGHT)
+
+        def rebuild():
+            if not popup.winfo_exists():
+                return
+            for child in body_frame.winfo_children():
+                child.destroy()
+            row_cards.clear()
+
+            count = len(self.folder_presets)
+            if select_mode and count > 0:
+                header_label.config(
+                    text=f"적용할 프리셋을 선택하세요 ({count}/{self.MAX_PRESETS}) · 숫자 1~{count} 또는 ↑↓ + Enter"
+                )
+            elif count > 0:
+                header_label.config(
+                    text=f"하위 폴더 프리셋 ({count}/{self.MAX_PRESETS}) · 적용 시 원본 폴더 안에 생성·연결됩니다"
+                )
+            else:
+                header_label.config(text=f"하위 폴더 프리셋 (0/{self.MAX_PRESETS})")
+
+            if count == 0:
+                empty_box = tk.Frame(
+                    body_frame,
+                    bg=self.THEME['bg_slot_empty'],
+                    highlightbackground=self.THEME['border_subtle'],
+                    highlightthickness=1,
+                    padx=16,
+                    pady=22,
+                )
+                empty_box.grid(row=0, column=0, sticky='ew', pady=6)
+                tk.Label(
+                    empty_box,
+                    text="등록된 하위 폴더 프리셋이 없습니다.\n아래 [+ 프리셋 추가] 버튼으로 자주 쓰는 하위 폴더 묶음을 최대 9개까지 저장하세요.",
+                    bg=self.THEME['bg_slot_empty'],
+                    fg=self.THEME['text_secondary'],
+                    font=self.FONTS['ui'],
+                    justify=tk.CENTER,
+                ).pack()
+            else:
+                if selected_idx[0] >= count:
+                    selected_idx[0] = count - 1
+                for idx, preset in enumerate(self.folder_presets):
+                    card = tk.Frame(
+                        body_frame,
+                        bg=self.THEME['bg_slot'],
+                        highlightbackground=self.THEME['border_slot'],
+                        highlightcolor=self.THEME['border_slot'],
+                        highlightthickness=1,
+                        padx=8,
+                        pady=6,
+                    )
+                    card.grid(row=idx, column=0, sticky='ew', pady=3)
+                    card.columnconfigure(1, weight=1)
+
+                    keycap = tk.Label(
+                        card,
+                        text=str(idx + 1),
+                        bg=self.THEME['keycap_bg'],
+                        fg=self.THEME['text_primary'],
+                        font=self.FONTS['keycap'],
+                        width=3,
+                        pady=2,
+                    )
+                    keycap.grid(row=0, column=0, padx=(0, 8))
+
+                    info_box = tk.Frame(card, bg=self.THEME['bg_slot'])
+                    info_box.grid(row=0, column=1, sticky='ew', padx=(0, 8))
+                    title_lbl = tk.Label(
+                        info_box,
+                        text=preset['name'],
+                        bg=self.THEME['bg_slot'],
+                        fg=self.THEME['text_primary'],
+                        font=self.FONTS['ui_bold'],
+                        anchor='w',
+                    )
+                    title_lbl.pack(fill=tk.X)
+                    folders_joined = '  ·  '.join(f"{n}" for n in preset['folders'])
+                    sub_lbl = tk.Label(
+                        info_box,
+                        text=self._fit_text_px(folders_joined, 280, 'meta'),
+                        bg=self.THEME['bg_slot'],
+                        fg=self.THEME['text_secondary'],
+                        font=self.FONTS['meta'],
+                        anchor='w',
+                        width=1,
+                    )
+                    sub_lbl.pack(fill=tk.X)
+                    self._add_tooltip(
+                        (info_box, title_lbl, sub_lbl),
+                        lambda p=preset: f"{p['name']}\n" + '\n'.join(f"[{k}] {v}" for k, v in enumerate(p['folders'], start=1)),
+                        font_key='ui',
+                    )
+
+                    self._make_button(
+                        card,
+                        "적용",
+                        lambda i=idx: apply_at(i),
+                        variant='primary',
+                        padx=10,
+                        pady=3,
+                    ).grid(row=0, column=2, padx=(0, 4))
+                    self._make_button(
+                        card,
+                        "편집",
+                        lambda i=idx: edit_at(i),
+                        padx=8,
+                        pady=3,
+                    ).grid(row=0, column=3, padx=(0, 4))
+                    self._make_button(
+                        card,
+                        "삭제",
+                        lambda i=idx: delete_at(i),
+                        variant='danger',
+                        padx=8,
+                        pady=3,
+                    ).grid(row=0, column=4)
+
+                    row_cards.append({
+                        'card': card,
+                        'keycap': keycap,
+                        'info': info_box,
+                        'title': title_lbl,
+                        'sub': sub_lbl,
+                    })
+
+                update_selection_highlight()
+
+            add_button.config(state='disabled' if count >= self.MAX_PRESETS else 'normal')
+            self._fit_popup_geometry(popup, min_w=520, min_h=240, pref_w=580)
+
+        def on_key(event):
+            key_sym = getattr(event, 'keysym', '')
+            if key_sym == 'Escape':
+                close_popup()
+                return "break"
+            if row_cards:
+                if key_sym in ('Up', 'Left'):
+                    selected_idx[0] = (selected_idx[0] - 1) % len(row_cards)
+                    update_selection_highlight()
+                    return "break"
+                if key_sym in ('Down', 'Right'):
+                    selected_idx[0] = (selected_idx[0] + 1) % len(row_cards)
+                    update_selection_highlight()
+                    return "break"
+                if key_sym in ('Return', 'KP_Enter', 'space'):
+                    if key_sym == 'space' and isinstance(getattr(event, 'widget', None), tk.Button):
+                        return
+                    apply_at(selected_idx[0])
+                    return "break"
+            digit = self._resolve_digit_from_event(event)
+            if digit and digit != '0':
+                idx = int(digit) - 1
+                if 0 <= idx < len(self.folder_presets):
+                    apply_at(idx)
+                    return "break"
+            return "break"
+
+        popup.bind("<KeyPress>", on_key)
+        rebuild()
+        popup.focus_set()
+
+    def _close_resort_popup(self, popup):
+        if self._resort_popup is popup:
+            self._resort_popup = None
+        if popup.winfo_exists():
+            popup.destroy()
+        self._restore_modal_parent(self.root)
+
+    def _close_resort_confirm_popup(self, popup):
+        if self._resort_confirm_popup is popup:
+            self._resort_confirm_popup = None
+        if popup.winfo_exists():
+            popup.destroy()
+        self._restore_modal_parent(self.root)
+
+    def open_resort_picker(self):
+        if self._resort_popup is not None and self._resort_popup.winfo_exists():
+            self._resort_popup.lift()
+            self._resort_popup.focus_set()
+            return
+
+        connected = [
+            (slot_num, self.destination_folders[slot_num])
+            for slot_num in sorted(self.destination_folders)
+            if os.path.isdir(self.destination_folders[slot_num])
+        ]
+        prev_src = self._previous_workspace_state.get('source_folder', '') if self._previous_workspace_state else ''
+        has_recovery = bool(prev_src and os.path.isdir(prev_src))
+        if not connected and not has_recovery:
+            self._set_feedback("재분류할 연결된 분류 폴더가 없습니다", 'info')
+            return
+
+        popup = Toplevel(self.root)
+        popup.title("재분류 폴더 선택")
+        popup.configure(bg=self.THEME['bg_chrome'])
+        popup.transient(self.root)
+        popup.grab_set()
+        popup.columnconfigure(0, weight=1)
+        self._resort_popup = popup
+
+        close_picker = lambda: self._close_resort_popup(popup)
+        popup.protocol("WM_DELETE_WINDOW", close_picker)
+
+        tk.Label(
+            popup,
+            text="원본으로 열어 재분류할 폴더를 선택하세요 (숫자 키 또는 ↑↓ + Enter)",
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['text_secondary'],
+            font=self.FONTS['ui'],
+            anchor='w',
+        ).grid(row=0, column=0, sticky='ew', padx=14, pady=(12, 8))
+
+        list_frame = tk.Frame(popup, bg=self.THEME['bg_chrome'])
+        list_frame.grid(row=1, column=0, sticky='ew', padx=14)
+        list_frame.columnconfigure(0, weight=1)
+
+        items = []
+        row_cards = []
+        selected_idx = [0]
+
+        def activate_item(item_num):
+            close_picker()
+            if item_num == 0:
+                self.restore_previous_workspace()
+            else:
+                self.open_resort_confirm_modal(item_num)
+
+        def update_highlight():
+            for idx, info in enumerate(row_cards):
+                active = idx == selected_idx[0]
+                bg = self.THEME['bg_slot_hover'] if active else self.THEME['bg_slot']
+                border = self.THEME['accent_solid'] if active else self.THEME['border_slot']
+                kbg = self.THEME['keycap_active_bg'] if active else self.THEME['keycap_bg']
+                kfg = self.THEME['text_on_accent'] if active else self.THEME['text_primary']
+                info['card'].config(bg=bg, highlightbackground=border, highlightcolor=border)
+                info['name'].config(bg=bg)
+                info['count'].config(bg=bg)
+                info['keycap'].config(bg=kbg, fg=kfg)
+
+        for row_idx, (slot_num, path) in enumerate(connected):
+            folder_name = os.path.basename(os.path.normpath(path)) or path
+            photo_count = self._count_photos_in_folder(path)
+            card = tk.Frame(
+                list_frame,
+                bg=self.THEME['bg_slot'],
+                highlightbackground=self.THEME['border_slot'],
+                highlightcolor=self.THEME['border_slot'],
+                highlightthickness=1,
+                cursor='hand2',
+                padx=8,
+                pady=6,
+            )
+            card.grid(row=row_idx, column=0, sticky='ew', pady=3)
+            card.columnconfigure(1, weight=1)
+
+            keycap = tk.Label(
+                card,
+                text=str(slot_num),
+                bg=self.THEME['keycap_bg'],
+                fg=self.THEME['text_primary'],
+                font=self.FONTS['keycap'],
+                width=3,
+                pady=2,
+            )
+            keycap.grid(row=0, column=0, padx=(0, 8))
+
+            name_lbl = tk.Label(
+                card,
+                text=folder_name,
+                bg=self.THEME['bg_slot'],
+                fg=self.THEME['text_primary'],
+                font=self.FONTS['ui_bold'],
+                anchor='w',
+            )
+            name_lbl.grid(row=0, column=1, sticky='ew')
+
+            count_lbl = tk.Label(
+                card,
+                text=f"사진 {photo_count}장",
+                bg=self.THEME['bg_slot'],
+                fg=self.THEME['text_secondary'],
+                font=self.FONTS['meta'],
+                anchor='e',
+            )
+            count_lbl.grid(row=0, column=2, padx=(8, 0))
+
+            for w in (card, keycap, name_lbl, count_lbl):
+                w.bind('<Button-1>', lambda _e, sn=slot_num: activate_item(sn))
+            self._add_tooltip((card, name_lbl), lambda p=path: p, font_key='ui')
+            items.append(slot_num)
+            row_cards.append({'card': card, 'keycap': keycap, 'name': name_lbl, 'count': count_lbl})
+
+        next_row = len(connected)
+        if has_recovery:
+            if connected:
+                tk.Frame(list_frame, bg=self.THEME['border_subtle'], height=1).grid(
+                    row=next_row, column=0, sticky='ew', pady=(6, 6)
+                )
+                next_row += 1
+            prev_name = os.path.basename(os.path.normpath(prev_src)) or prev_src
+            card = tk.Frame(
+                list_frame,
+                bg=self.THEME['bg_slot'],
+                highlightbackground=self.THEME['border_slot'],
+                highlightcolor=self.THEME['border_slot'],
+                highlightthickness=1,
+                cursor='hand2',
+                padx=8,
+                pady=6,
+            )
+            card.grid(row=next_row, column=0, sticky='ew', pady=3)
+            card.columnconfigure(1, weight=1)
+
+            keycap = tk.Label(
+                card,
+                text="0",
+                bg=self.THEME['keycap_bg'],
+                fg=self.THEME['text_primary'],
+                font=self.FONTS['keycap'],
+                width=3,
+                pady=2,
+            )
+            keycap.grid(row=0, column=0, padx=(0, 8))
+
+            name_lbl = tk.Label(
+                card,
+                text=f"직전 폴더·설정으로 복귀 ({prev_name})",
+                bg=self.THEME['bg_slot'],
+                fg=self.THEME['status_info'],
+                font=self.FONTS['ui_bold'],
+                anchor='w',
+            )
+            name_lbl.grid(row=0, column=1, sticky='ew')
+
+            count_lbl = tk.Label(
+                card,
+                text="되돌리기",
+                bg=self.THEME['bg_slot'],
+                fg=self.THEME['text_secondary'],
+                font=self.FONTS['meta'],
+                anchor='e',
+            )
+            count_lbl.grid(row=0, column=2, padx=(8, 0))
+
+            for w in (card, keycap, name_lbl, count_lbl):
+                w.bind('<Button-1>', lambda _e: activate_item(0))
+            self._add_tooltip((card, name_lbl), lambda p=prev_src: p, font_key='ui')
+            items.append(0)
+            row_cards.append({'card': card, 'keycap': keycap, 'name': name_lbl, 'count': count_lbl})
+
+        update_highlight()
+
+        footer = tk.Frame(popup, bg=self.THEME['bg_chrome'])
+        footer.grid(row=2, column=0, sticky='ew', padx=14, pady=(10, 12))
+        self._make_button(footer, "닫기 (Esc)", close_picker, padx=12, pady=4).pack(side=tk.RIGHT)
+
+        def on_key(event):
+            key_sym = getattr(event, 'keysym', '')
+            if key_sym == 'Escape':
+                close_picker()
+                return "break"
+            if key_sym in ('Up', 'Left'):
+                selected_idx[0] = (selected_idx[0] - 1) % len(items)
+                update_highlight()
+                return "break"
+            if key_sym in ('Down', 'Right'):
+                selected_idx[0] = (selected_idx[0] + 1) % len(items)
+                update_highlight()
+                return "break"
+            if key_sym in ('Return', 'KP_Enter', 'space'):
+                if key_sym == 'space' and isinstance(getattr(event, 'widget', None), tk.Button):
+                    return
+                activate_item(items[selected_idx[0]])
+                return "break"
+            digit = self._resolve_digit_from_event(event)
+            if digit is not None:
+                num = int(digit)
+                if num in items:
+                    activate_item(num)
+                    return "break"
+            return "break"
+
+        popup.bind("<KeyPress>", on_key)
+        self._fit_popup_geometry(popup, min_w=460, min_h=200, pref_w=500)
+        popup.focus_set()
+
+    def open_resort_confirm_modal(self, folder_number):
+        if self._resort_confirm_popup is not None and self._resort_confirm_popup.winfo_exists():
+            self._resort_confirm_popup.lift()
+            self._resort_confirm_popup.focus_set()
+            return
+        target_folder = self.destination_folders.get(folder_number)
+        if not target_folder or not os.path.isdir(target_folder):
+            messagebox.showwarning("폴더 없음", f"분류 폴더 [{folder_number}] 경로를 찾을 수 없습니다.")
+            return
+
+        folder_name = os.path.basename(os.path.normpath(target_folder)) or target_folder
+        photo_count = self._count_photos_in_folder(target_folder)
+
+        popup = Toplevel(self.root)
+        popup.title("분류 폴더 재분류")
+        popup.configure(bg=self.THEME['bg_chrome'])
+        popup.transient(self.root)
+        popup.grab_set()
+        popup.columnconfigure(0, weight=1)
+        self._resort_confirm_popup = popup
+        self._resort_confirm_selected_index = 0
+
+        close_confirm = lambda: self._close_resort_confirm_popup(popup)
+        popup.protocol("WM_DELETE_WINDOW", close_confirm)
+
+        tk.Label(
+            popup,
+            text=f"[{folder_number}] {folder_name} 폴더를 원본으로 열어 재분류할까요?",
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['text_primary'],
+            font=self.FONTS['empty_title'],
+            anchor='w',
+            wraplength=500,
+        ).grid(row=0, column=0, sticky='ew', padx=16, pady=(14, 4))
+
+        path_label = tk.Label(
+            popup,
+            text=f"{self._fit_path_px(target_folder, 420, 'meta')}  ·  사진 {photo_count}장",
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['text_secondary'],
+            font=self.FONTS['meta'],
+            anchor='w',
+        )
+        path_label.grid(row=1, column=0, sticky='ew', padx=16, pady=(0, 10))
+        self._add_tooltip(path_label, lambda p=target_folder: p, font_key='ui')
+
+        options = [
+            ('keep', '1', "기존 분류 폴더 유지", f"겹치는 [{folder_number}] {folder_name} 슬롯만 자동 해제합니다"),
+            ('reset_preset', '2', "초기화 후 프리셋 적용 (2-1)", "분류 폴더를 비우고 하위 폴더 프리셋 창을 엽니다"),
+            ('reset_settings', '3', "초기화 후 분류 폴더 설정창 (2-2)", "분류 폴더를 비우고 분류 폴더 선택 창을 엽니다"),
+        ]
+
+        cards_frame = tk.Frame(popup, bg=self.THEME['bg_chrome'])
+        cards_frame.grid(row=2, column=0, sticky='ew', padx=16)
+        cards_frame.columnconfigure(0, weight=1)
+        option_widgets = []
+
+        def confirm_mode(mode_key):
+            close_confirm()
+            self._perform_resort_transition(target_folder, mode_key)
+
+        def update_option_highlight():
+            sel = self._resort_confirm_selected_index
+            for idx, item in enumerate(option_widgets):
+                active = idx == sel
+                bg = self.THEME['bg_slot_hover'] if active else self.THEME['bg_slot']
+                border = self.THEME['accent_solid'] if active else self.THEME['border_slot']
+                kbg = self.THEME['keycap_active_bg'] if active else self.THEME['keycap_bg']
+                kfg = self.THEME['text_on_accent'] if active else self.THEME['text_primary']
+                item['card'].config(bg=bg, highlightbackground=border, highlightcolor=border)
+                item['text_box'].config(bg=bg)
+                item['title'].config(bg=bg)
+                item['desc'].config(bg=bg)
+                item['keycap'].config(bg=kbg, fg=kfg)
+
+        for idx, (mode_key, digit_text, title_text, desc_text) in enumerate(options):
+            card = tk.Frame(
+                cards_frame,
+                bg=self.THEME['bg_slot'],
+                highlightbackground=self.THEME['border_slot'],
+                highlightcolor=self.THEME['border_slot'],
+                highlightthickness=2 if idx == 0 else 2,
+                cursor='hand2',
+                padx=10,
+                pady=8,
+            )
+            card.grid(row=idx, column=0, sticky='ew', pady=4)
+            card.columnconfigure(1, weight=1)
+
+            keycap = tk.Label(
+                card,
+                text=digit_text,
+                bg=self.THEME['keycap_bg'],
+                fg=self.THEME['text_primary'],
+                font=self.FONTS['keycap'],
+                width=3,
+                pady=2,
+            )
+            keycap.grid(row=0, column=0, padx=(0, 10))
+
+            text_box = tk.Frame(card, bg=self.THEME['bg_slot'])
+            text_box.grid(row=0, column=1, sticky='ew')
+            title_lbl = tk.Label(
+                text_box,
+                text=title_text,
+                bg=self.THEME['bg_slot'],
+                fg=self.THEME['text_primary'],
+                font=self.FONTS['ui_bold'],
+                anchor='w',
+            )
+            title_lbl.pack(fill=tk.X)
+            desc_lbl = tk.Label(
+                text_box,
+                text=desc_text,
+                bg=self.THEME['bg_slot'],
+                fg=self.THEME['text_secondary'],
+                font=self.FONTS['meta'],
+                anchor='w',
+            )
+            desc_lbl.pack(fill=tk.X)
+
+            for w in (card, keycap, text_box, title_lbl, desc_lbl):
+                w.bind('<Button-1>', lambda _e, mk=mode_key: confirm_mode(mk))
+                w.bind('<Enter>', lambda _e, i=idx: (setattr(self, '_resort_confirm_selected_index', i), update_option_highlight()))
+
+            option_widgets.append({
+                'mode': mode_key,
+                'card': card,
+                'keycap': keycap,
+                'text_box': text_box,
+                'title': title_lbl,
+                'desc': desc_lbl,
+            })
+
+        update_option_highlight()
+
+        footer = tk.Frame(popup, bg=self.THEME['bg_chrome'])
+        footer.grid(row=3, column=0, sticky='ew', padx=16, pady=(10, 14))
+        tk.Label(
+            footer,
+            text="←/→ 또는 ↑/↓ 선택 · Enter/Space 확인 · 1~3 바로 실행 · Esc 취소",
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['text_muted'],
+            font=self.FONTS['meta'],
+            anchor='w',
+        ).pack(side=tk.LEFT)
+        self._make_button(footer, "취소", close_confirm, padx=10, pady=4).pack(side=tk.RIGHT)
+
+        def on_key(event):
+            key_sym = getattr(event, 'keysym', '')
+            if key_sym == 'Escape':
+                close_confirm()
+                return "break"
+            if key_sym in ('Left', 'Up'):
+                self._resort_confirm_selected_index = (self._resort_confirm_selected_index - 1) % len(options)
+                update_option_highlight()
+                return "break"
+            if key_sym in ('Right', 'Down'):
+                self._resort_confirm_selected_index = (self._resort_confirm_selected_index + 1) % len(options)
+                update_option_highlight()
+                return "break"
+            if key_sym in ('Return', 'KP_Enter', 'space'):
+                if key_sym == 'space' and isinstance(getattr(event, 'widget', None), tk.Button):
+                    return
+                confirm_mode(options[self._resort_confirm_selected_index][0])
+                return "break"
+            digit = self._resolve_digit_from_event(event)
+            if digit in ('1', '2', '3'):
+                confirm_mode(options[int(digit) - 1][0])
+                return "break"
+            return "break"
+
+        popup.bind("<KeyPress>", on_key)
+        self._fit_popup_geometry(popup, min_w=500, min_h=300, pref_w=540)
+        popup.focus_set()
+
+    def _perform_resort_transition(self, target_folder, mode):
+        self._previous_workspace_state = {
+            'source_folder': self.source_folder,
+            'destination_folders': dict(self.destination_folders),
+        }
+        if self.is_sorting_mode:
+            self.is_sorting_mode = False
+            self.update_sort_button()
+
+        self.source_folder = target_folder
+        folder_name = os.path.basename(os.path.normpath(target_folder)) or target_folder
+
+        if mode == 'keep':
+            cleared = self._clear_destination_overlaps_with_source(target_folder)
+            self.load_photos(notify_empty=True)
+            self.update_labels()
+            self.save_settings()
+            if cleared:
+                joined = ', '.join(str(s) for s in cleared)
+                self._set_feedback(f"재분류 전환: {folder_name} (겹치는 [{joined}] 해제됨)", 'info')
+            else:
+                self._set_feedback(f"재분류 전환: {folder_name}", 'info')
+        elif mode == 'reset_preset':
+            self.destination_folders.clear()
+            self.load_photos(notify_empty=False)
+            self.update_labels()
+            self.save_settings()
+            self._set_feedback(f"재분류 전환: {folder_name} · 적용할 프리셋을 선택하세요", 'info')
+            self.open_presets_popup(parent=self.root, select_mode=True)
+        elif mode == 'reset_settings':
+            self.destination_folders.clear()
+            self.load_photos(notify_empty=False)
+            self.update_labels()
+            self.save_settings()
+            self._set_feedback(f"재분류 전환: {folder_name} · 분류 폴더를 새로 지정하세요", 'info')
+            self.select_specific_destination_folders()
+
+    def restore_previous_workspace(self):
+        if not self._previous_workspace_state:
+            self._set_feedback("되돌아갈 직전 작업 폴더 기록이 없습니다", 'info')
+            return False
+        prev_source = self._previous_workspace_state.get('source_folder', '')
+        prev_dests = self._previous_workspace_state.get('destination_folders', {})
+        if not prev_source or not os.path.isdir(prev_source):
+            messagebox.showwarning("복귀 불가", "직전 원본 폴더를 찾을 수 없습니다.")
+            return False
+
+        self._previous_workspace_state = {
+            'source_folder': self.source_folder,
+            'destination_folders': dict(self.destination_folders),
+        }
+        if self.is_sorting_mode:
+            self.is_sorting_mode = False
+            self.update_sort_button()
+
+        self.source_folder = prev_source
+        self.destination_folders = {
+            int(k): v for k, v in prev_dests.items() if isinstance(v, str) and os.path.isdir(v)
+        }
+        self._clear_destination_overlaps_with_source(self.source_folder)
+        self.load_photos(notify_empty=False)
+        self.update_labels()
+        self.save_settings()
+        folder_name = os.path.basename(os.path.normpath(prev_source)) or prev_source
+        self._set_feedback(f"직전 작업 폴더로 복귀됨: {folder_name}", 'info')
+        return True
 
     def toggle_sorting_mode(self):
         if not self.source_folder:
@@ -1628,6 +2967,8 @@ class PhotoSorterApp:
         self.update_destination_bar()
 
     def handle_keypress(self, event):
+        if self._has_active_modal():
+            return "break"
         char = getattr(event, 'char', '')
         if self.is_sorting_mode and char.isdecimal():
             folder_number = int(char)
@@ -1724,6 +3065,7 @@ class PhotoSorterApp:
             ('원본 폴더 선택', 'select_source_folder'),
             ('모든 분류 폴더 선택', 'select_all_destination_folders'),
             ('분류 폴더 선택', 'select_specific_destination_folders'),
+            ('분류 폴더 재분류', 'resort_folder'),
             ('단축키 설정', 'set_shortcuts'),
             ('분류 시작', 'toggle_sorting_mode'),
             ('실행 취소', 'undo_move')  # 실행 취소 추가
@@ -1893,7 +3235,7 @@ class PhotoSorterApp:
             return "break"
 
     def execute_shortcut(self, event, func_name):
-        if self.waiting_for_key and self._shortcut_popup is not None and self._shortcut_popup.winfo_exists():
+        if self._has_active_modal():
             return "break"
         func = self.function_map.get(func_name)
         if func:
