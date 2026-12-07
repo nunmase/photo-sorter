@@ -1,1 +1,3 @@
 Pillow>=9.1
+pillow-heif>=0.16
+rawpy>=0.19

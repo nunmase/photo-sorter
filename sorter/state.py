@@ -4,6 +4,7 @@ from enum import Enum
 class AppMode(str, Enum):
     IDLE = 'idle'
     SORTING = 'sorting'
+    MOVING = 'moving'
     PEEKING = 'peeking'
     MODAL = 'modal'
 
@@ -19,6 +20,18 @@ class ModalKind(str, Enum):
     WARNING_CONFIRM = 'warning_confirm'
 
 
+_MODAL_ORDER = {
+    ModalKind.DEST_SETTINGS: 1,
+    ModalKind.SHORTCUTS: 1,
+    ModalKind.PRESETS: 2,
+    ModalKind.RESORT_PICKER: 2,
+    ModalKind.PRESET_EDITOR: 3,
+    ModalKind.RESORT_CONFIRM: 3,
+    ModalKind.CAPTURING_KEY: 4,
+    ModalKind.WARNING_CONFIRM: 5,
+}
+
+
 class AppStateMachine:
     """Explicit finite state machine shared across Python UI and future backends."""
 
@@ -26,6 +39,7 @@ class AppStateMachine:
 
     def __init__(self):
         self.base_mode = AppMode.IDLE
+        self.busy_op = None
         self.peek_kind = None
         self.modal_stack = []
 
@@ -33,6 +47,8 @@ class AppStateMachine:
     def mode(self):
         if self.modal_stack:
             return AppMode.MODAL
+        if self.busy_op is not None:
+            return AppMode.MOVING
         if self.peek_kind is not None:
             return AppMode.PEEKING
         return self.base_mode
@@ -40,6 +56,10 @@ class AppStateMachine:
     @property
     def is_sorting(self):
         return self.base_mode == AppMode.SORTING
+
+    @property
+    def is_busy(self):
+        return self.busy_op is not None
 
     @property
     def active_modal(self):
@@ -54,8 +74,15 @@ class AppStateMachine:
     def exit_sorting(self):
         self.base_mode = AppMode.IDLE
 
+    def start_busy(self, op_name='move'):
+        self.peek_kind = None
+        self.busy_op = op_name
+
+    def end_busy(self):
+        self.busy_op = None
+
     def start_peek(self, kind):
-        if kind not in self.VALID_PEEK_KINDS or self.modal_stack:
+        if kind not in self.VALID_PEEK_KINDS or self.modal_stack or self.busy_op is not None:
             return False
         self.peek_kind = kind
         return True
@@ -89,7 +116,12 @@ class AppStateMachine:
     def reconcile_modals(self, live_kinds):
         live_set = set(live_kinds)
         self.modal_stack = [k for k in self.modal_stack if k in live_set]
-        for kind in live_kinds:
+        ordered = (
+            list(live_kinds)
+            if isinstance(live_kinds, (list, tuple))
+            else sorted(live_set, key=lambda k: _MODAL_ORDER.get(k, 99))
+        )
+        for kind in ordered:
             if kind not in self.modal_stack:
                 self.modal_stack.append(kind)
         if self.modal_stack:
@@ -97,6 +129,7 @@ class AppStateMachine:
 
     def reset(self):
         self.base_mode = AppMode.IDLE
+        self.busy_op = None
         self.peek_kind = None
         self.modal_stack.clear()
 
@@ -104,10 +137,10 @@ class AppStateMachine:
         return self.mode == AppMode.SORTING
 
     def can_peek(self):
-        return not self.modal_stack
+        return not self.modal_stack and self.busy_op is None
 
     def can_execute_global_shortcut(self):
-        return not self.modal_stack
+        return not self.modal_stack and self.busy_op is None
 
     def can_capture_key(self):
         return self.active_modal == ModalKind.CAPTURING_KEY

@@ -36,6 +36,8 @@ THEME = {
     'badge_idle_fg': '#B4B4C0',
     'badge_active_bg': '#451418',
     'badge_active_fg': '#FCA5A5',
+    'badge_busy_bg': '#1E3A5F',
+    'badge_busy_fg': '#93C5FD',
     'badge_peek_prev_bg': '#3D2B10',
     'badge_peek_prev_fg': '#FCD34D',
     'badge_peek_next_bg': '#10323A',

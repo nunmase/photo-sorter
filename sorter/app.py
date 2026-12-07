@@ -1,5 +1,6 @@
 import datetime
 import os
+import queue
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
@@ -28,9 +29,9 @@ class PhotoSorterApp(PopupsMixin):
     THEME = ui_theme.THEME
     FONTS = ui_theme.FONTS
 
-    def __init__(self, root, initial_source=None):
+    def __init__(self, root, initial_source=None, enable_preload=False, async_file_ops=False):
         self.root = root
-        self.root.title("사진 분류 프로그램 1.6")
+        self.root.title("사진 분류 프로그램 1.7")
         screen_w = max(640, self.root.winfo_screenwidth())
         screen_h = max(480, self.root.winfo_screenheight())
         init_w = min(1080, max(640, screen_w - 80))
@@ -66,8 +67,14 @@ class PhotoSorterApp(PopupsMixin):
         self._peek_trigger_keycode = None
         self._peek_info = None
         self._pre_peek_feedback = None
+        self._enable_preload = bool(enable_preload)
+        self._async_file_ops = bool(async_file_ops)
         self._photo_render_cache = image_ops.PhotoRenderCache(max_entries=4)
         self._render_cache = self._photo_render_cache.cache
+        self._preloader = image_ops.BackgroundPreloader(self._photo_render_cache, max_workers=2)
+        self._file_op_worker = fs_ops.FileOpWorker()
+        self._file_op_results = queue.Queue()
+        self._file_op_poll_job = None
 
         self.shortcuts = {
             'select_source_folder': None,
@@ -970,27 +977,94 @@ class PhotoSorterApp(PopupsMixin):
             self._relayout_toolbar()
         self._refresh_feedback_label()
 
+    @staticmethod
+    def _unpack_history_entry(entry):
+        if len(entry) >= 4:
+            return entry[0], entry[1], entry[2], tuple(entry[3] or ())
+        return entry[0], entry[1], entry[2], ()
+
+    @staticmethod
+    def _format_sidecar_suffix(sidecar_names):
+        if not sidecar_names:
+            return ""
+        exts = []
+        for name in sidecar_names:
+            ext = os.path.splitext(name)[1].lstrip('.').upper()
+            if ext and ext not in exts:
+                exts.append(ext)
+        if not exts:
+            return ""
+        return f" (+{', '.join(exts)})"
+
+    def _schedule_file_op_poll(self):
+        if self._file_op_poll_job is not None:
+            return
+        try:
+            if self.root.winfo_exists():
+                self._file_op_poll_job = self.root.after(10, self._poll_file_op_results)
+        except Exception:
+            self._file_op_poll_job = None
+
+    def _poll_file_op_results(self):
+        self._file_op_poll_job = None
+        while True:
+            try:
+                callback, err = self._file_op_results.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback(err)
+            except Exception:
+                pass
+        if self.state_machine.is_busy:
+            self._schedule_file_op_poll()
+
+    def _notify_busy(self):
+        self._set_feedback("파일 작업이 진행 중입니다. 잠시만 기다려주세요", 'info')
+
+    def _schedule_preload(self, frame_width, frame_height):
+        if not self._enable_preload or not self.source_folder:
+            return
+        candidates = []
+        if self.photo_list:
+            for offset in (1, 2):
+                idx = self.current_photo_index + offset
+                if 0 <= idx < len(self.photo_list):
+                    candidates.append(os.path.join(self.source_folder, self.photo_list[idx]))
+        if self.move_history:
+            _, prev_dest_path, _, _ = self._unpack_history_entry(self.move_history[-1])
+            if prev_dest_path:
+                candidates.append(prev_dest_path)
+        if candidates:
+            self._preloader.schedule(candidates, frame_width, frame_height)
+
     def _update_photo_meta(self):
         if self._peek_mode is not None and self._peek_info is not None:
             self._update_peek_meta()
             return
         if self.photo_list and 0 <= self.current_photo_index < len(self.photo_list):
             filename = self.photo_list[self.current_photo_index]
+            sidecars = fs_ops.find_photo_sidecars(self.source_folder, filename)
+            badge_tags = fs_ops.format_photo_badge_tags(filename, sidecars)
+            display_title = f"{filename}{badge_tags}"
             idx_part = f"{self.current_photo_index + 1} / {len(self.photo_list)}  ·  "
             dim_part = (
                 f"  ·  {self.current_photo_dimensions[0]}×{self.current_photo_dimensions[1]}"
                 if self.current_photo_dimensions
                 else ""
             )
-            full_text = f"{idx_part}{filename}{dim_part}"
-            self._full_photo_meta_text = full_text
+            full_text = f"{idx_part}{display_title}{dim_part}"
+            self._full_photo_meta_text = (
+                f"{full_text}  ·  동반 파일: {', '.join(sidecars)}" if sidecars else full_text
+            )
             inner_w = self._get_container_width(getattr(self, 'meta_inner', None), fallback_pad=28)
             photo_budget = max(220, int(inner_w * 0.45))
             if self._measure_text(full_text, 'meta') <= photo_budget:
                 shown_text = full_text
             else:
-                name_budget = max(60, photo_budget - self._measure_text(f"{idx_part}{dim_part}", 'meta'))
-                shown_text = f"{idx_part}{self._fit_text_px(filename, name_budget, 'meta')}{dim_part}"
+                fixed_w = self._measure_text(f"{idx_part}{badge_tags}{dim_part}", 'meta')
+                name_budget = max(48, photo_budget - fixed_w)
+                shown_text = f"{idx_part}{self._fit_text_px(filename, name_budget, 'meta')}{badge_tags}{dim_part}"
             self.photo_meta_label.config(text=shown_text, fg=self.THEME['text_primary'])
         else:
             self._full_photo_meta_text = ""
@@ -1041,6 +1115,9 @@ class PhotoSorterApp(PopupsMixin):
             slot['name'].config(text=display_name, bg=base_bg, fg=name_fg)
 
     def on_destination_slot_click(self, folder_number):
+        if self.state_machine.is_busy:
+            self._notify_busy()
+            return
         if self.state_machine.mode == AppMode.PEEKING:
             self._set_feedback("비교 미리보기 키를 뗀 뒤 분류하세요", 'info')
             return
@@ -1085,6 +1162,9 @@ class PhotoSorterApp(PopupsMixin):
             self._set_feedback(f"분류 폴더 [{folder_number}] 연결됨: {folder_name}", 'info')
 
     def on_sort_option_changed(self, *args):
+        if self.state_machine.is_busy:
+            self._notify_busy()
+            return
         if hasattr(self, 'sort_option_menu'):
             self.sort_option_menu.selection_clear()
         self.root.focus_set()
@@ -1099,6 +1179,9 @@ class PhotoSorterApp(PopupsMixin):
         self._update_photo_meta()
 
     def on_destination_slot_middle_click(self, folder_number):
+        if self.state_machine.is_busy:
+            self._notify_busy()
+            return
         if folder_number not in self.destination_folders:
             self._set_feedback(f"분류 폴더 [{folder_number}]은(는) 이미 비어 있습니다", 'secondary')
             return
@@ -1126,6 +1209,9 @@ class PhotoSorterApp(PopupsMixin):
         )
 
     def on_destination_slot_right_click(self, folder_number):
+        if self.state_machine.is_busy:
+            self._notify_busy()
+            return
         if folder_number not in self.destination_folders:
             self._set_feedback("연결된 분류 폴더 카드에서 우클릭하면 재분류할 수 있습니다", 'info')
             return
@@ -1149,6 +1235,9 @@ class PhotoSorterApp(PopupsMixin):
         return sorted(cleared)
 
     def select_source_folder(self):
+        if self.state_machine.is_busy:
+            self._notify_busy()
+            return
         options = {'title': "원본 폴더 선택", 'parent': self.root}
         initialdir = self._get_source_initialdir()
         if initialdir:
@@ -1156,6 +1245,7 @@ class PhotoSorterApp(PopupsMixin):
         folder = filedialog.askdirectory(**options)
         if folder:
             self._end_peek(restore_display=False)
+            self._preloader.invalidate()
             self._photo_render_cache.clear()
             if self.is_sorting_mode:
                 self.is_sorting_mode = False
@@ -1178,6 +1268,7 @@ class PhotoSorterApp(PopupsMixin):
 
     def load_photos(self, notify_empty=True, preserve_filename=None):
         self._end_peek(restore_display=False)
+        self._preloader.invalidate()
         try:
             photo_files = fs_ops.list_photo_files(self.source_folder, extensions=self.SUPPORTED_EXTENSIONS)
         except OSError as error:
@@ -1242,7 +1333,14 @@ class PhotoSorterApp(PopupsMixin):
     def _sync_mode_badge(self):
         if not hasattr(self, 'mode_badge') or not self.mode_badge.winfo_exists():
             return
-        if self._peek_mode == 'prev':
+        if self.state_machine.mode == AppMode.MOVING:
+            busy_text = "복원 중" if self.state_machine.busy_op == 'undo' else "이동 중"
+            self.mode_badge.config(
+                text=busy_text,
+                bg=self.THEME['badge_busy_bg'],
+                fg=self.THEME['badge_busy_fg'],
+            )
+        elif self._peek_mode == 'prev':
             self.mode_badge.config(
                 text="◀ 직전 비교",
                 bg=self.THEME['badge_peek_prev_bg'],
@@ -1279,21 +1377,22 @@ class PhotoSorterApp(PopupsMixin):
         if not info or not hasattr(self, 'photo_meta_label') or not self.photo_meta_label.winfo_exists():
             return
         filename = info['name']
+        badge_tags = info.get('badge_tags', '')
         dims = info.get('dimensions')
         dim_part = f"  ·  {dims[0]}×{dims[1]}" if dims else ""
         if info['mode'] == 'prev':
             prefix = f"[직전 · {info['folder_label']}]  ·  "
         else:
             prefix = f"[다음 · {info['index'] + 1} / {len(self.photo_list)}]  ·  "
-        full_text = f"{prefix}{filename}{dim_part}"
+        full_text = f"{prefix}{filename}{badge_tags}{dim_part}"
         self._full_photo_meta_text = full_text
         inner_w = self._get_container_width(getattr(self, 'meta_inner', None), fallback_pad=28)
         photo_budget = max(220, int(inner_w * 0.45))
         if self._measure_text(full_text, 'meta') <= photo_budget:
             shown_text = full_text
         else:
-            name_budget = max(60, photo_budget - self._measure_text(f"{prefix}{dim_part}", 'meta'))
-            shown_text = f"{prefix}{self._fit_text_px(filename, name_budget, 'meta')}{dim_part}"
+            name_budget = max(48, photo_budget - self._measure_text(f"{prefix}{badge_tags}{dim_part}", 'meta'))
+            shown_text = f"{prefix}{self._fit_text_px(filename, name_budget, 'meta')}{badge_tags}{dim_part}"
         fg_key = 'badge_peek_prev_fg' if info['mode'] == 'prev' else 'badge_peek_next_fg'
         self.photo_meta_label.config(text=shown_text, fg=self.THEME[fg_key])
         self._refresh_info_label()
@@ -1327,7 +1426,7 @@ class PhotoSorterApp(PopupsMixin):
             if not self.move_history:
                 self._set_feedback("비교할 직전 분류 사진이 없습니다", 'info')
                 return
-            _, dest_path, photo_name = self.move_history[-1]
+            _, dest_path, photo_name, sidecar_pairs = self._unpack_history_entry(self.move_history[-1])
             if not os.path.isfile(dest_path):
                 self._set_feedback("직전 분류 사진 파일을 찾을 수 없습니다", 'err')
                 return
@@ -1336,10 +1435,12 @@ class PhotoSorterApp(PopupsMixin):
             except Exception:
                 self._set_feedback("직전 분류 사진을 불러올 수 없습니다", 'err')
                 return
+            sidecar_names = [os.path.basename(sc_dst) for _, sc_dst in sidecar_pairs]
             peek_info = {
                 'mode': 'prev',
                 'path': dest_path,
                 'name': photo_name,
+                'badge_tags': fs_ops.format_photo_badge_tags(photo_name, sidecar_names),
                 'dimensions': oriented_size,
                 'folder_label': self._format_peek_folder_label(os.path.dirname(dest_path)),
             }
@@ -1356,10 +1457,12 @@ class PhotoSorterApp(PopupsMixin):
                 next_path = os.path.join(self.source_folder, next_name)
                 try:
                     rendered_img, oriented_size = self._load_and_render_photo(next_path, frame_w, frame_height)
+                    next_sidecars = fs_ops.find_photo_sidecars(self.source_folder, next_name)
                     peek_info = {
                         'mode': 'next',
                         'path': next_path,
                         'name': next_name,
+                        'badge_tags': fs_ops.format_photo_badge_tags(next_name, next_sidecars),
                         'dimensions': oriented_size,
                         'index': idx,
                     }
@@ -1424,6 +1527,7 @@ class PhotoSorterApp(PopupsMixin):
 
     def _redraw_after_resize(self):
         self.resize_job = None
+        self._preloader.invalidate()
         if self._peek_mode is not None:
             self._render_active_peek()
         else:
@@ -1439,6 +1543,7 @@ class PhotoSorterApp(PopupsMixin):
                 self.current_photo_dimensions = oriented_size
                 self.image_label.config(image=self.photo_image, text='')
                 self._update_photo_meta()
+                self._schedule_preload(frame_width, frame_height)
                 return
             except Exception:
                 self.current_photo_index += 1
@@ -1537,6 +1642,7 @@ class PhotoSorterApp(PopupsMixin):
 
     def _perform_resort_transition(self, target_folder, mode):
         self._end_peek(restore_display=False)
+        self._preloader.invalidate()
         self._photo_render_cache.clear()
         self._previous_workspace_state = {
             'source_folder': self.source_folder,
@@ -1585,6 +1691,7 @@ class PhotoSorterApp(PopupsMixin):
             return False
 
         self._end_peek(restore_display=False)
+        self._preloader.invalidate()
         self._photo_render_cache.clear()
         self._previous_workspace_state = {
             'source_folder': self.source_folder,
@@ -1607,6 +1714,9 @@ class PhotoSorterApp(PopupsMixin):
         return True
 
     def refresh_current_folder(self):
+        if self.state_machine.is_busy:
+            self._notify_busy()
+            return
         if not self.source_folder:
             self._set_feedback("새로고침할 원본 폴더가 선택되지 않았습니다", 'info')
             return
@@ -1631,6 +1741,9 @@ class PhotoSorterApp(PopupsMixin):
         self._set_feedback(f"폴더를 새로고침했습니다 ({len(self.photo_list)}장)", 'info')
 
     def toggle_sorting_mode(self):
+        if self.state_machine.is_busy:
+            self._notify_busy()
+            return
         if not self.source_folder or not os.path.isdir(self.source_folder):
             messagebox.showwarning("원본 폴더 없음", "먼저 원본 폴더를 선택하세요.", parent=self.root)
             return
@@ -1679,6 +1792,9 @@ class PhotoSorterApp(PopupsMixin):
         if self._has_active_modal():
             if self._peek_mode is not None:
                 self._end_peek(restore_display=True)
+            return "break"
+        if self.state_machine.is_busy:
+            self._notify_busy()
             return "break"
 
         key_sym = getattr(event, 'keysym', '')
@@ -1738,6 +1854,9 @@ class PhotoSorterApp(PopupsMixin):
                     return "break"
 
     def move_photo(self, folder_number):
+        if self.state_machine.is_busy:
+            self._notify_busy()
+            return
         self._end_peek(restore_display=False)
         if self.current_photo_index >= len(self.photo_list):
             self.is_sorting_mode = False
@@ -1771,34 +1890,91 @@ class PhotoSorterApp(PopupsMixin):
             return
         destination_path = os.path.join(dest_dir, photo_to_move)
 
-        try:
-            fs_ops.move_without_overwrite(source_path, destination_path)
-        except OSError as error:
-            self._set_feedback(f"이동 실패: {photo_to_move}", 'err')
-            messagebox.showerror("이동 오류", str(error), parent=self.root)
+        sidecar_names = fs_ops.find_photo_sidecars(self.source_folder, photo_to_move)
+        sidecar_pairs = [
+            (os.path.join(self.source_folder, sc), os.path.join(dest_dir, sc))
+            for sc in sidecar_names
+        ]
+        pairs = [(source_path, destination_path)] + sidecar_pairs
+        sidecar_suffix = self._format_sidecar_suffix(sidecar_names)
+        dest_name = os.path.basename(os.path.normpath(dest_dir)) or dest_dir
+
+        def _finish_move(error=None):
+            if self.state_machine.is_busy:
+                self.state_machine.end_busy()
+                try:
+                    if self.root.winfo_exists():
+                        self._sync_mode_badge()
+                except Exception:
+                    pass
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except Exception:
+                return
+            if error is not None:
+                self._set_feedback(f"이동 실패: {photo_to_move}", 'err')
+                messagebox.showerror("이동 오류", str(error), parent=self.root)
+                return
+
+            self.move_history.append(
+                (source_path, destination_path, photo_to_move, tuple(sidecar_pairs))
+            )
+            if (
+                self.current_photo_index < len(self.photo_list)
+                and self.photo_list[self.current_photo_index] == photo_to_move
+            ):
+                del self.photo_list[self.current_photo_index]
+            elif photo_to_move in self.photo_list:
+                self.photo_list.remove(photo_to_move)
+
+            finished = self.current_photo_index >= len(self.photo_list)
+            if finished:
+                self.is_sorting_mode = False
+                self.update_sort_button()
+            self.display_photo()
+            self._update_shortcut_hints()
+            self._set_feedback(
+                f"이동됨: {photo_to_move}{sidecar_suffix} → [{folder_number}] {dest_name}",
+                'ok',
+            )
+            if finished:
+                messagebox.showinfo("완료", "모든 사진이 분류되었습니다.", parent=self.root)
+
+        if self._async_file_ops:
+            self.state_machine.start_busy('move')
+            self._sync_mode_badge()
+            self._set_feedback(
+                f"이동 중: {photo_to_move}{sidecar_suffix} → [{folder_number}] {dest_name}",
+                'info',
+            )
+            self._file_op_worker.submit(
+                lambda: fs_ops.move_bundle_without_overwrite(pairs),
+                lambda err: self._file_op_results.put((_finish_move, err)),
+            )
+            self._schedule_file_op_poll()
             return
 
-        self.move_history.append((source_path, destination_path, photo_to_move))
-        del self.photo_list[self.current_photo_index]
-        dest_name = os.path.basename(os.path.normpath(dest_dir)) or dest_dir
-        finished = self.current_photo_index >= len(self.photo_list)
-        if finished:
-            self.is_sorting_mode = False
-            self.update_sort_button()
-        self.display_photo()
-        self._update_shortcut_hints()
-        self._set_feedback(f"이동됨: {photo_to_move} → [{folder_number}] {dest_name}", 'ok')
-        if finished:
-            messagebox.showinfo("완료", "모든 사진이 분류되었습니다.", parent=self.root)
+        move_err = None
+        try:
+            fs_ops.move_bundle_without_overwrite(pairs)
+        except OSError as error:
+            move_err = error
+        _finish_move(move_err)
 
     def undo_move(self):
+        if self.state_machine.is_busy:
+            self._notify_busy()
+            return
         self._end_peek(restore_display=False)
         if not self.move_history:
             self._set_feedback("실행 취소할 이동 기록이 없습니다", 'info')
             messagebox.showinfo("실행 취소 불가", "실행 취소할 작업이 없습니다.", parent=self.root)
             return
 
-        source_path, destination_path, photo_name = self.move_history[-1]
+        source_path, destination_path, photo_name, sidecar_pairs = self._unpack_history_entry(
+            self.move_history[-1]
+        )
         if not os.path.lexists(destination_path):
             self._set_feedback(f"복원할 파일이 없습니다: {photo_name}", 'err')
             messagebox.showerror("실행 취소 오류", f"이동된 파일을 찾을 수 없습니다.\n{destination_path}", parent=self.root)
@@ -1809,30 +1985,69 @@ class PhotoSorterApp(PopupsMixin):
             messagebox.showerror("실행 취소 오류", f"원본 폴더를 찾을 수 없습니다.\n{source_dir}", parent=self.root)
             return
 
-        try:
-            fs_ops.move_without_overwrite(destination_path, source_path)
-        except OSError as error:
-            self._set_feedback(f"실행 취소 실패: {photo_name}", 'err')
-            messagebox.showerror("실행 취소 오류", str(error), parent=self.root)
+        active_sidecar_pairs = [
+            (sc_dst, sc_src) for sc_src, sc_dst in sidecar_pairs if os.path.lexists(sc_dst)
+        ]
+        reverse_pairs = [(destination_path, source_path)] + active_sidecar_pairs
+        restored_names = [os.path.basename(sc_src) for _, sc_src in active_sidecar_pairs]
+        sidecar_suffix = self._format_sidecar_suffix(restored_names)
+
+        def _finish_undo(error=None):
+            if self.state_machine.is_busy:
+                self.state_machine.end_busy()
+                try:
+                    if self.root.winfo_exists():
+                        self._sync_mode_badge()
+                except Exception:
+                    pass
+            try:
+                if not self.root.winfo_exists():
+                    return
+            except Exception:
+                return
+            if error is not None:
+                self._set_feedback(f"실행 취소 실패: {photo_name}", 'err')
+                messagebox.showerror("실행 취소 오류", str(error), parent=self.root)
+                return
+
+            if self.move_history:
+                self.move_history.pop()
+            if self.source_folder:
+                original_folder = os.path.normcase(os.path.realpath(source_dir))
+                current_folder = os.path.normcase(os.path.realpath(self.source_folder))
+                if original_folder == current_folder and photo_name not in self.photo_list:
+                    insert_idx = min(self.current_photo_index, len(self.photo_list))
+                    self.current_photo_index = insert_idx
+                    self.photo_list.insert(insert_idx, photo_name)
+                    self.display_photo()
+            self._update_shortcut_hints()
+            self._set_feedback(f"실행 취소됨: {photo_name}{sidecar_suffix} 복원", 'info')
+
+        if self._async_file_ops:
+            self.state_machine.start_busy('undo')
+            self._sync_mode_badge()
+            self._set_feedback(f"복원 중: {photo_name}{sidecar_suffix}", 'info')
+            self._file_op_worker.submit(
+                lambda: fs_ops.move_bundle_without_overwrite(reverse_pairs),
+                lambda err: self._file_op_results.put((_finish_undo, err)),
+            )
+            self._schedule_file_op_poll()
             return
 
-        self.move_history.pop()
-        if self.source_folder:
-            original_folder = os.path.normcase(os.path.realpath(source_dir))
-            current_folder = os.path.normcase(os.path.realpath(self.source_folder))
-            if original_folder == current_folder and photo_name not in self.photo_list:
-                insert_idx = min(self.current_photo_index, len(self.photo_list))
-                self.current_photo_index = insert_idx
-                self.photo_list.insert(insert_idx, photo_name)
-                self.display_photo()
-        self._update_shortcut_hints()
-        self._set_feedback(f"실행 취소됨: {photo_name} 복원", 'info')
+        undo_err = None
+        try:
+            fs_ops.move_bundle_without_overwrite(reverse_pairs)
+        except OSError as error:
+            undo_err = error
+        _finish_undo(undo_err)
 
     def on_closing(self):
         self._end_peek(restore_display=False)
+        self._preloader.shutdown()
+        self._file_op_worker.shutdown(wait=True, timeout=2.0)
         self._photo_render_cache.clear()
         self.state_machine.reset()
-        for attr in ('resize_job', '_layout_job', '_dest_popup_resize_job'):
+        for attr in ('resize_job', '_layout_job', '_dest_popup_resize_job', '_file_op_poll_job'):
             job_id = getattr(self, attr, None)
             if job_id is not None:
                 try:
@@ -1854,6 +2069,9 @@ class PhotoSorterApp(PopupsMixin):
 
     def execute_shortcut(self, event, func_name):
         if self._has_active_modal():
+            return "break"
+        if self.state_machine.is_busy:
+            self._notify_busy()
             return "break"
         if not self.state_machine.can_execute_global_shortcut():
             return "break"

@@ -2313,3 +2313,208 @@ class StartupCliAndStateIntegrationTests(unittest.TestCase):
         self.assertEqual(app.state_machine.active_modal, ModalKind.SHORTCUTS)
         app._close_shortcuts_popup(sc)
         self.assertEqual(app.state_machine.mode, AppMode.SORTING)
+
+
+class V17FormatsPreloadAndAsyncTests(unittest.TestCase):
+    def setUp(self):
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.base = Path(workspace.name)
+        self.appdata = self.base / 'appdata'
+        self.appdata.mkdir()
+        self.enterContext(patch.dict(os.environ, {'APPDATA': str(self.appdata)}))
+        self.errors = self.enterContext(patch('photo_sorter.messagebox.showerror'))
+        self.infos = self.enterContext(patch('photo_sorter.messagebox.showinfo'))
+        self.warnings = self.enterContext(patch('photo_sorter.messagebox.showwarning'))
+
+    @staticmethod
+    def close_app(app):
+        try:
+            app._preloader.shutdown()
+        except Exception:
+            pass
+        try:
+            app._file_op_worker.shutdown(wait=True, timeout=2.0)
+        except Exception:
+            pass
+        try:
+            exists = app.root.winfo_exists()
+        except tk.TclError:
+            exists = False
+        if not exists:
+            return
+        app.root.unbind('<Configure>')
+        for callback in app.root.tk.splitlist(app.root.tk.call('after', 'info')):
+            try:
+                app.root.after_cancel(callback)
+            except tk.TclError:
+                pass
+        app.root.destroy()
+
+    def _new_app(self, initial_source=None, enable_preload=False, async_file_ops=False):
+        root = tk.Tk()
+        root.geometry('1080x720+-2000+-2000')
+        root.update_idletasks()
+        app = PhotoSorterApp(
+            root,
+            initial_source=initial_source,
+            enable_preload=enable_preload,
+            async_file_ops=async_file_ops,
+        )
+        self.addCleanup(self.close_app, app)
+        return app
+
+    @staticmethod
+    def _pump_until(root, predicate, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            root.update()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        root.update()
+        return predicate()
+
+    def test_live_photo_heic_sidecars_move_collision_guard_and_undo(self):
+        from photo_sorter import HEIF_AVAILABLE
+
+        src = self.base / 'live_src'
+        dest_1 = self.base / 'live_dest1'
+        src.mkdir()
+        dest_1.mkdir()
+
+        ext = 'heic' if HEIF_AVAILABLE else 'jpg'
+        fmt = 'HEIF' if HEIF_AVAILABLE else 'JPEG'
+        primary_name = f'IMG_0001.{ext}'
+        primary_path = src / primary_name
+        Image.new('RGB', (120, 80), color=(30, 140, 210)).save(primary_path, format=fmt)
+        mov_path = src / 'IMG_0001.MOV'
+        aae_path = src / 'IMG_0001.AAE'
+        solo_mov = src / 'solo_clip.MOV'
+        mov_path.write_bytes(b'ftypqt-live-video')
+        aae_path.write_bytes(b'<plist>edit</plist>')
+        solo_mov.write_bytes(b'standalone-video')
+
+        app = self._new_app(initial_source=str(src))
+        app.destination_folders = {1: str(dest_1)}
+        app.update_labels()
+        app.toggle_sorting_mode()
+
+        self.assertEqual(app.photo_list, [primary_name])
+        self.assertEqual(app.current_photo_dimensions, (120, 80))
+        self.assertIn('[LIVE+AAE]', app.photo_meta_label.cget('text'))
+        self.assertIn('동반 파일:', app._full_photo_meta_text)
+
+        # Colliding sidecar at destination aborts whole bundle move before touching primary photo
+        conflict_mov = dest_1 / 'IMG_0001.MOV'
+        conflict_mov.write_bytes(b'existing')
+        app.move_photo(1)
+        self.assertTrue(self.errors.called)
+        self.assertTrue(primary_path.exists())
+        self.assertTrue(mov_path.exists())
+        self.assertTrue(aae_path.exists())
+        self.assertFalse((dest_1 / primary_name).exists())
+        conflict_mov.unlink()
+
+        # Clean bundle move relocates photo + MOV + AAE while leaving solo video untouched
+        app.move_photo(1)
+        self.assertFalse(primary_path.exists())
+        self.assertFalse(mov_path.exists())
+        self.assertFalse(aae_path.exists())
+        self.assertTrue((dest_1 / primary_name).exists())
+        self.assertTrue((dest_1 / 'IMG_0001.MOV').exists())
+        self.assertTrue((dest_1 / 'IMG_0001.AAE').exists())
+        self.assertTrue(solo_mov.exists())
+
+        # Undo restores full bundle
+        app.undo_move()
+        self.assertTrue(primary_path.exists())
+        self.assertTrue(mov_path.exists())
+        self.assertTrue(aae_path.exists())
+        self.assertFalse((dest_1 / primary_name).exists())
+        self.assertFalse((dest_1 / 'IMG_0001.MOV').exists())
+        self.assertEqual(app.photo_list, [primary_name])
+
+    def test_background_preload_warms_pil_cache_without_locking_files(self):
+        src = self.base / 'preload_src'
+        dest_1 = self.base / 'preload_dest1'
+        src.mkdir()
+        dest_1.mkdir()
+        for idx, color in enumerate(((200, 40, 40), (40, 200, 40), (40, 40, 200)), start=1):
+            Image.new('RGB', (100, 60), color=color).save(src / f'0{idx}.jpg', format='JPEG')
+
+        app = self._new_app(initial_source=str(src), enable_preload=True)
+        app.destination_folders = {1: str(dest_1)}
+        app._preloader.wait_idle(timeout=5.0)
+
+        fw, fh = app._get_stage_dimensions()
+        key2 = app._photo_render_cache.make_cache_key(str(src / '02.jpg'), fw, fh)
+        key3 = app._photo_render_cache.make_cache_key(str(src / '03.jpg'), fw, fh)
+        self.assertTrue(app._photo_render_cache.has_pil_cached(key2))
+        self.assertTrue(app._photo_render_cache.has_pil_cached(key3))
+
+        # Moving 01.jpg succeeds without file locks and displaying preloaded 02.jpg does not re-decode it
+        from sorter import image_ops as real_image_ops
+        app.toggle_sorting_mode()
+        with patch('sorter.image_ops._decode_image_from_bytes', wraps=real_image_ops._decode_image_from_bytes) as spy_decode:
+            app.move_photo(1)
+            app._preloader.wait_idle(timeout=5.0)
+        decoded_names = [os.path.basename(call.args[0]) for call in spy_decode.call_args_list]
+        self.assertNotIn('02.jpg', decoded_names)
+        self.assertTrue((dest_1 / '01.jpg').exists())
+        self.assertEqual(app.photo_list, ['02.jpg', '03.jpg'])
+        self.assertIn('02.jpg', app.photo_meta_label.cget('text'))
+
+    def test_async_move_and_undo_lock_inputs_and_complete_on_ui_thread(self):
+        import threading
+        from photo_sorter import AppMode
+        from sorter import fs_ops as real_fs_ops
+
+        src = self.base / 'async_src'
+        dest_1 = self.base / 'async_dest1'
+        dest_2 = self.base / 'async_dest2'
+        for p in (src, dest_1, dest_2):
+            p.mkdir()
+        for name in ('01.jpg', '02.jpg', '03.jpg'):
+            Image.new('RGB', (90, 60), color=(80, 90, 200)).save(src / name, format='JPEG')
+
+        app = self._new_app(initial_source=str(src), async_file_ops=True)
+        app.destination_folders = {1: str(dest_1), 2: str(dest_2)}
+        app.update_labels()
+        app.toggle_sorting_mode()
+
+        move_started = threading.Event()
+        move_release = threading.Event()
+        real_move = real_fs_ops.move_bundle_without_overwrite
+
+        def slow_move(pairs):
+            move_started.set()
+            move_release.wait(timeout=5.0)
+            return real_move(pairs)
+
+        with patch('sorter.app.fs_ops.move_bundle_without_overwrite', side_effect=slow_move):
+            app.move_photo(1)
+            self.assertTrue(move_started.wait(timeout=3.0))
+            self.assertEqual(app.state_machine.mode, AppMode.MOVING)
+            self.assertEqual(app.mode_badge.cget('text'), '이동 중')
+
+            # Duplicate keypresses & slot clicks while MOVING must be blocked
+            app.handle_keypress(SimpleNamespace(keysym='2', char='2', keycode=50, state=0))
+            app.on_destination_slot_click(2)
+            self.assertEqual(list(dest_2.iterdir()), [])
+
+            move_release.set()
+            self.assertTrue(self._pump_until(app.root, lambda: not app.state_machine.is_busy))
+
+        self.assertEqual(app.state_machine.mode, AppMode.SORTING)
+        self.assertEqual(app.mode_badge.cget('text'), '분류 중')
+        self.assertFalse((src / '01.jpg').exists())
+        self.assertTrue((dest_1 / '01.jpg').exists())
+        self.assertEqual(app.photo_list, ['02.jpg', '03.jpg'])
+
+        # Async undo restores photo cleanly on UI thread
+        app.undo_move()
+        self.assertTrue(self._pump_until(app.root, lambda: not app.state_machine.is_busy))
+        self.assertTrue((src / '01.jpg').exists())
+        self.assertFalse((dest_1 / '01.jpg').exists())
+        self.assertEqual(app.photo_list, ['01.jpg', '02.jpg', '03.jpg'])
