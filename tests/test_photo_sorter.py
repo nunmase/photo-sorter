@@ -2162,3 +2162,154 @@ class HoldToPeekComparisonTests(unittest.TestCase):
         self.assertEqual(restarted._peek_mode, 'next')
         restarted.handle_keyrelease(SimpleNamespace(keysym='KP_Delete', char='', keycode=46, state=0))
         self.assertIsNone(restarted._peek_mode)
+
+
+class StartupCliAndStateIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        base = Path(workspace.name)
+        self.base = base
+        self.appdata = base / 'settings'
+        self.saved_source = base / 'saved_source'
+        self.cli_source = base / 'cli_source'
+        self.other_dest = base / 'other_dest'
+        for d in (self.saved_source, self.cli_source, self.other_dest):
+            d.mkdir(parents=True, exist_ok=True)
+
+        Image.new('RGB', (30, 20), 'gray').save(self.saved_source / 'old_only.jpg', format='JPEG')
+        Image.new('RGB', (40, 20), 'red').save(self.cli_source / 'IMG_01.jpg', format='JPEG')
+        Image.new('RGB', (60, 30), 'green').save(self.cli_source / 'IMG_02.jpg', format='JPEG')
+        Image.new('RGB', (80, 40), 'blue').save(self.cli_source / 'IMG_03.jpg', format='JPEG')
+
+        settings_path = self.appdata / 'PhotoSorter' / 'settings.json'
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(
+            json.dumps(
+                {
+                    'source_folder': str(self.saved_source),
+                    'destination_folders': {
+                        '1': str(self.cli_source),
+                        '2': str(self.other_dest),
+                    },
+                    'folder_presets': [{'name': '기본', 'folders': ['선별', '보류']}],
+                    'shortcuts': {'toggle_sorting_mode': 'a'},
+                    'selected_sort_option': '파일 이름 오름차순',
+                },
+                ensure_ascii=False,
+            ),
+            encoding='utf-8',
+        )
+
+        self.enterContext(patch.dict(os.environ, {'APPDATA': str(self.appdata)}))
+        self.errors = self.enterContext(patch('photo_sorter.messagebox.showerror'))
+        self.infos = self.enterContext(patch('photo_sorter.messagebox.showinfo'))
+        self.warnings = self.enterContext(patch('photo_sorter.messagebox.showwarning'))
+
+    @staticmethod
+    def close_root(root):
+        try:
+            exists = root.winfo_exists()
+        except tk.TclError:
+            exists = False
+        if not exists:
+            return
+        root.unbind('<Configure>')
+        for callback in root.tk.splitlist(root.tk.call('after', 'info')):
+            root.after_cancel(callback)
+        root.destroy()
+
+    def _new_app(self, initial_source=None):
+        root = tk.Tk()
+        self.addCleanup(self.close_root, root)
+        root.geometry('1080x720+-2000+-2000')
+        root.update_idletasks()
+        return PhotoSorterApp(root, initial_source=initial_source)
+
+    def test_cli_folder_file_and_invalid_path_startup(self):
+        from sorter import fs_ops as real_fs_ops
+
+        # CLI folder overrides saved source_folder WITHOUT listing saved_source first
+        with patch('sorter.app.fs_ops.list_photo_files', wraps=real_fs_ops.list_photo_files) as spy_list:
+            app = self._new_app(initial_source=str(self.cli_source))
+        scanned_paths = [os.path.normcase(os.path.realpath(c.args[0])) for c in spy_list.call_args_list]
+        self.assertEqual(scanned_paths, [os.path.normcase(os.path.realpath(self.cli_source))])
+
+        self.assertEqual(app.source_folder, str(self.cli_source))
+        self.assertEqual(app.photo_list, ['IMG_01.jpg', 'IMG_02.jpg', 'IMG_03.jpg'])
+        self.assertEqual(app.current_photo_index, 0)
+        self.assertNotIn(1, app.destination_folders)
+        self.assertEqual(app.destination_folders, {2: str(self.other_dest)})
+        self.assertEqual(app.folder_presets, [{'name': '기본', 'folders': ['선별', '보류']}])
+        self.assertEqual(app.shortcuts['toggle_sorting_mode'], 'a')
+        self.close_root(app.root)
+
+        # CLI specific image file starts right on that photo inside its parent folder
+        app_file = self._new_app(initial_source=str(self.cli_source / 'IMG_02.jpg'))
+        self.assertEqual(app_file.source_folder, str(self.cli_source))
+        self.assertEqual(app_file.current_photo_index, 1)
+        self.assertEqual(app_file.current_photo_dimensions, (60, 30))
+        self.close_root(app_file.root)
+
+        # Non-existent CLI path falls back safely to saved settings with error feedback
+        app_missing = self._new_app(initial_source=str(self.base / 'missing_folder_xyz'))
+        self.assertEqual(app_missing.source_folder, str(self.saved_source))
+        self.assertIn('찾을 수 없습니다', app_missing.feedback_label.cget('text'))
+
+    def test_live_state_machine_tracks_sorting_peeking_and_nested_modals(self):
+        from photo_sorter import AppMode, ModalKind
+
+        app = self._new_app(initial_source=str(self.cli_source))
+        self.assertEqual(app.state_machine.mode, AppMode.IDLE)
+
+        app.toggle_sorting_mode()
+        self.assertEqual(app.state_machine.mode, AppMode.SORTING)
+        self.assertTrue(app.state_machine.can_classify())
+
+        # Peek while sorting moves state machine to PEEKING and returns to SORTING on release
+        app.handle_keypress(SimpleNamespace(keysym='Right', char='', keycode=39, state=0))
+        self.assertEqual(app.state_machine.mode, AppMode.PEEKING)
+        self.assertFalse(app.state_machine.can_classify())
+        app.handle_keyrelease(SimpleNamespace(keysym='Right', char='', keycode=39, state=0))
+        self.assertEqual(app.state_machine.mode, AppMode.SORTING)
+
+        # Nested modals: DEST_SETTINGS -> PRESETS -> WARNING_CONFIRM -> unwind back to SORTING
+        app.select_specific_destination_folders()
+        app._dest_popup.geometry('700x500+-2000+-2000')
+        self.assertEqual(app.state_machine.mode, AppMode.MODAL)
+        self.assertEqual(app.state_machine.active_modal, ModalKind.DEST_SETTINGS)
+
+        app.open_presets_popup(parent=app._dest_popup)
+        app._preset_popup.geometry('580x320+-2000+-2000')
+        self.assertEqual(app.state_machine.active_modal, ModalKind.PRESETS)
+
+        app._open_warning_confirm_modal(
+            title='테스트',
+            message='확인',
+            confirm_text='확인',
+            on_confirm=lambda: None,
+            parent=app._preset_popup,
+        )
+        app._confirm_popup.geometry('480x180+-2000+-2000')
+        self.assertEqual(app.state_machine.active_modal, ModalKind.WARNING_CONFIRM)
+
+        app._close_confirm_popup(app._confirm_popup, app._preset_popup)
+        self.assertEqual(app.state_machine.active_modal, ModalKind.PRESETS)
+
+        app._close_presets_popup(app._preset_popup, app._dest_popup)
+        self.assertEqual(app.state_machine.active_modal, ModalKind.DEST_SETTINGS)
+
+        app._close_destination_popup(app._dest_popup)
+        self.assertEqual(app.state_machine.mode, AppMode.SORTING)
+
+        # Shortcuts + key capture modal state transitions
+        app.set_shortcuts()
+        sc = app._shortcut_popup
+        sc.geometry('560x440+-2000+-2000')
+        self.assertEqual(app.state_machine.active_modal, ModalKind.SHORTCUTS)
+        app.wait_for_key(sc, 'undo_move', app.shortcut_key_labels['undo_move'])
+        self.assertTrue(app.state_machine.can_capture_key())
+        app._cancel_key_capture(sc)
+        self.assertEqual(app.state_machine.active_modal, ModalKind.SHORTCUTS)
+        app._close_shortcuts_popup(sc)
+        self.assertEqual(app.state_machine.mode, AppMode.SORTING)
