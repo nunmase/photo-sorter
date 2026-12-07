@@ -1,12 +1,14 @@
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import tkinter as tk
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageTk
 
 from photo_sorter import PhotoSorterApp
 
@@ -111,3 +113,639 @@ class PhotoSorterTests(unittest.TestCase):
         self.assertTrue(self.original.exists())
         self.assertFalse(self.sorted.exists())
         self.assertEqual(self.app.photo_list, ['other.png'])
+
+
+class ShortcutRegressionTests(unittest.TestCase):
+    def setUp(self):
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        base = Path(workspace.name)
+        self.appdata = base / 'settings'
+        self.source = base / 'source'
+        self.destination = base / 'destination'
+        self.source.mkdir()
+        self.destination.mkdir()
+        self.original = self.source / 'photo.png'
+        self.sorted = self.destination / 'photo.png'
+        Image.new('RGB', (16, 16), 'red').save(self.original)
+
+        self.enterContext(patch.dict(os.environ, {'APPDATA': str(self.appdata)}))
+        self.errors = self.enterContext(patch('photo_sorter.messagebox.showerror'))
+        self.infos = self.enterContext(patch('photo_sorter.messagebox.showinfo'))
+        self.warnings = self.enterContext(patch('photo_sorter.messagebox.showwarning'))
+
+    @staticmethod
+    def close_root(root):
+        try:
+            exists = root.winfo_exists()
+        except tk.TclError:
+            exists = False
+        if not exists:
+            return
+        root.unbind('<Configure>')
+        for callback in root.tk.splitlist(root.tk.call('after', 'info')):
+            root.after_cancel(callback)
+        root.destroy()
+
+    def _new_app(self):
+        root = tk.Tk()
+        self.addCleanup(self.close_root, root)
+        root.geometry('800x600+-2000+-2000')
+        root.update_idletasks()
+        return PhotoSorterApp(root)
+
+    @staticmethod
+    def _get_popup(root):
+        popup = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+        popup.geometry('400x350+-2000+-2000')
+        root.update()
+        return popup
+
+    def test_unset_shortcuts_display_eopseum_instead_of_none(self):
+        app = self._new_app()
+        app.set_shortcuts()
+        app.root.update()
+
+        labels = {k: v.cget('text') for k, v in app.shortcut_key_labels.items()}
+        self.assertEqual(len(labels), 6)
+        for text in labels.values():
+            self.assertEqual(text, '현재 단축키: 없음')
+            self.assertNotIn('None', text)
+
+        app.save_settings()
+        self.close_root(app.root)
+
+        restarted = self._new_app()
+        restarted.set_shortcuts()
+        restarted.root.update()
+        for text in (v.cget('text') for v in restarted.shortcut_key_labels.values()):
+            self.assertEqual(text, '현재 단축키: 없음')
+
+    def test_shortcut_capture_saves_immediately_and_persists_across_restart(self):
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(self.destination)}
+        app.load_photos()
+
+        app.set_shortcuts()
+        popup = self._get_popup(app.root)
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
+        popup.focus_force()
+        app.root.update()
+        popup.event_generate('<KeyPress-z>', keysym='z')
+        app.root.update()
+
+        settings_path = Path(app.get_settings_path())
+        self.assertTrue(settings_path.exists())
+        saved = json.loads(settings_path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['shortcuts']['undo_move'], 'z')
+        self.assertEqual(app.shortcut_key_labels['undo_move'].cget('text'), '현재 단축키: z')
+
+        # Simulate exit without going through on_closing()
+        self.close_root(app.root)
+
+        restarted = self._new_app()
+        restarted.set_shortcuts()
+        popup2 = self._get_popup(restarted.root)
+        self.assertEqual(restarted.shortcut_key_labels['undo_move'].cget('text'), '현재 단축키: z')
+        for fn, label in restarted.shortcut_key_labels.items():
+            if fn != 'undo_move':
+                self.assertEqual(label.cget('text'), '현재 단축키: 없음')
+        restarted._close_shortcuts_popup(popup2)
+        restarted.root.update()
+
+        undo_calls = []
+        orig_undo = restarted.undo_move
+
+        def spy_undo():
+            undo_calls.append('undo')
+            return orig_undo()
+
+        restarted.function_map['undo_move'] = spy_undo
+        restarted.toggle_sorting_mode()
+        restarted.handle_keypress(SimpleNamespace(char='1'))
+        restarted.root.update()
+        self.assertFalse(self.original.exists())
+        self.assertTrue(self.sorted.exists())
+
+        restarted.root.focus_force()
+        restarted.root.update()
+        restarted.root.event_generate('<KeyPress-z>', keysym='z')
+        restarted.root.update()
+
+        self.assertEqual(undo_calls, ['undo'])
+        self.assertTrue(self.original.exists())
+        self.assertFalse(self.sorted.exists())
+        self.assertEqual(restarted.photo_list, ['photo.png'])
+
+    def test_reassignment_unbinds_old_key_resolves_conflict_and_executes_once(self):
+        app = self._new_app()
+        calls = []
+        app.function_map['undo_move'] = lambda: calls.append('undo_move')
+        app.function_map['toggle_sorting_mode'] = lambda: calls.append('toggle_sorting_mode')
+
+        app.set_shortcuts()
+        popup = self._get_popup(app.root)
+
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
+        popup.focus_force()
+        app.root.update()
+        popup.event_generate('<KeyPress-z>', keysym='z')
+        app.root.update()
+        self.assertEqual(calls, [])
+
+        # Reassigning 'z' to toggle_sorting_mode clears undo_move and must not trigger undo_move
+        app.wait_for_key(popup, 'toggle_sorting_mode', app.shortcut_key_labels['toggle_sorting_mode'])
+        popup.focus_force()
+        app.root.update()
+        popup.event_generate('<KeyPress-z>', keysym='z')
+        app.root.update()
+        self.assertEqual(calls, [])
+        self.assertIsNone(app.shortcuts['undo_move'])
+        self.assertEqual(app.shortcuts['toggle_sorting_mode'], 'z')
+        self.assertEqual(app.shortcut_key_labels['undo_move'].cget('text'), '현재 단축키: 없음')
+
+        # Reassigning toggle_sorting_mode from 'z' to 'u' must unbind 'z'
+        app.wait_for_key(popup, 'toggle_sorting_mode', app.shortcut_key_labels['toggle_sorting_mode'])
+        popup.focus_force()
+        app.root.update()
+        popup.event_generate('<KeyPress-u>', keysym='u')
+        app.root.update()
+
+        app._close_shortcuts_popup(popup)
+        app.root.update()
+
+        app.set_shortcuts()
+        popup_reopened = self._get_popup(app.root)
+        self.assertEqual(app.shortcut_key_labels['undo_move'].cget('text'), '현재 단축키: 없음')
+        self.assertEqual(app.shortcut_key_labels['toggle_sorting_mode'].cget('text'), '현재 단축키: u')
+        app._close_shortcuts_popup(popup_reopened)
+        app.root.update()
+
+        app.root.focus_force()
+        app.root.update()
+        app.root.event_generate('<KeyPress-z>', keysym='z')
+        app.root.update()
+        self.assertEqual(calls, [])
+
+        app.root.event_generate('<KeyPress-u>', keysym='u')
+        app.root.update()
+        self.assertEqual(calls, ['toggle_sorting_mode'])
+
+        # Capturing when event.widget is a child button still cleans up popup <Key> and re-enables buttons
+        app.set_shortcuts()
+        popup2 = self._get_popup(app.root)
+        buttons = [c for c in popup2.winfo_children() if isinstance(c, tk.Button)]
+        app.wait_for_key(popup2, 'undo_move', app.shortcut_key_labels['undo_move'])
+        app.capture_key(SimpleNamespace(keysym='k', char='k', widget=buttons[0]))
+        self.assertEqual(app.shortcuts['undo_move'], 'k')
+        self.assertEqual(popup2.bind('<Key>'), '')
+        self.assertTrue(all(str(btn.cget('state')) == 'normal' for btn in buttons))
+
+    def test_digit_keys_legacy_settings_and_invalid_keysym_handling(self):
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(self.destination)}
+        app.load_photos()
+
+        app.set_shortcuts()
+        popup = self._get_popup(app.root)
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
+        for digit in [str(n) for n in range(1, 10)]:
+            app.capture_key(SimpleNamespace(keysym=digit, char=digit, widget=popup))
+            self.assertIsNone(app.shortcuts['undo_move'])
+            self.assertIsNotNone(app.waiting_for_key)
+        self.assertEqual(self.warnings.call_count, 9)
+
+        popup.focus_force()
+        app.root.update()
+        popup.event_generate('<KeyPress-z>', keysym='z')
+        app.root.update()
+        self.assertEqual(app.shortcuts['undo_move'], 'z')
+
+        # Korean IME '??' keysym should warn cleanly without corrupting 'z'
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
+        app.capture_key(SimpleNamespace(keysym='??', char='', widget=popup))
+        self.assertEqual(self.warnings.call_count, 10)
+        self.assertEqual(app.shortcuts['undo_move'], 'z')
+        self.assertIsNotNone(app.waiting_for_key)
+        saved_mid = json.loads(Path(app.get_settings_path()).read_text(encoding='utf-8'))
+        self.assertEqual(saved_mid['shortcuts']['undo_move'], 'z')
+
+        popup.focus_force()
+        app.root.update()
+        popup.event_generate('<KeyPress-u>', keysym='u')
+        app.root.update()
+        self.assertEqual(app.shortcuts['undo_move'], 'u')
+        app._close_shortcuts_popup(popup)
+        app.root.update()
+
+        # Numeric classification key 1 still moves photos in sorting mode
+        app.toggle_sorting_mode()
+        app.handle_keypress(SimpleNamespace(char='1'))
+        app.root.update()
+        self.assertTrue(self.sorted.exists())
+        self.close_root(app.root)
+
+        # Legacy v1.0-style settings + bad keys in JSON should load safely without error
+        settings_path = self.appdata / 'PhotoSorter' / 'settings.json'
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        legacy_settings = {
+            'source_folder': '',
+            'destination_folders': {},
+            'shortcuts': {
+                'select_source_folder': 'o',
+                'set_shortcuts': '??',
+                'toggle_sorting_mode': '1',
+            },
+            'selected_sort_option': '파일 이름 오름차순',
+        }
+        settings_path.write_text(json.dumps(legacy_settings, ensure_ascii=False), encoding='utf-8')
+
+        legacy_app = self._new_app()
+        self.assertEqual(legacy_app.shortcuts['select_source_folder'], 'o')
+        self.assertIsNone(legacy_app.shortcuts['set_shortcuts'])
+        self.assertIsNone(legacy_app.shortcuts['toggle_sorting_mode'])
+        self.assertIsNone(legacy_app.shortcuts['undo_move'])
+        self.assertFalse(legacy_app.root.bind_all('<Button-1>'))
+
+        legacy_app.set_shortcuts()
+        self._get_popup(legacy_app.root)
+        self.assertEqual(legacy_app.shortcut_key_labels['select_source_folder'].cget('text'), '현재 단축키: o')
+        self.assertEqual(legacy_app.shortcut_key_labels['set_shortcuts'].cget('text'), '현재 단축키: 없음')
+        self.assertEqual(legacy_app.shortcut_key_labels['toggle_sorting_mode'].cget('text'), '현재 단축키: 없음')
+        self.assertEqual(legacy_app.shortcut_key_labels['undo_move'].cget('text'), '현재 단축키: 없음')
+
+    def test_ime_toggle_keys_are_ignored_without_warning_during_capture(self):
+        app = self._new_app()
+        app.set_shortcuts()
+        popup = self._get_popup(app.root)
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
+
+        ime_toggle_events = [
+            SimpleNamespace(keysym='Hangul', keycode=21, char='', widget=popup),
+            SimpleNamespace(keysym='??', keycode=21, char='', widget=popup),
+            SimpleNamespace(keysym='Hangul_Hanja', keycode=25, char='', widget=popup),
+            SimpleNamespace(keysym='??', keycode=229, char='', widget=popup),
+        ]
+        for event in ime_toggle_events:
+            result = app.capture_key(event)
+            self.assertEqual(result, 'break')
+            self.assertIsNone(app.shortcuts['undo_move'])
+            self.assertIsNotNone(app.waiting_for_key)
+
+        self.assertEqual(self.warnings.call_count, 0)
+
+    def test_korean_ime_letter_auto_maps_to_english_on_capture_and_runtime(self):
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(self.destination)}
+        app.load_photos()
+
+        app.set_shortcuts()
+        popup = self._get_popup(app.root)
+
+        # Windows Korean IME pressing physical Z sends keysym='??', keycode=90
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
+        app.capture_key(SimpleNamespace(keysym='??', keycode=90, char='', widget=popup))
+        self.assertEqual(app.shortcuts['undo_move'], 'z')
+        self.assertEqual(app.shortcut_key_labels['undo_move'].cget('text'), '현재 단축키: z')
+        saved = json.loads(Path(app.get_settings_path()).read_text(encoding='utf-8'))
+        self.assertEqual(saved['shortcuts']['undo_move'], 'z')
+        self.assertEqual(self.warnings.call_count, 0)
+
+        # Fallback via 2-beolsik Hangul character 'ㅕ' -> 'u' when keycode is VK_PROCESSKEY (229)
+        app.wait_for_key(popup, 'toggle_sorting_mode', app.shortcut_key_labels['toggle_sorting_mode'])
+        app.capture_key(SimpleNamespace(keysym='??', keycode=229, char='ㅕ', widget=popup))
+        self.assertEqual(app.shortcuts['toggle_sorting_mode'], 'u')
+        self.assertEqual(self.warnings.call_count, 0)
+
+        # Reserved digit via keycode=49 ('1') is still rejected
+        app.wait_for_key(popup, 'select_source_folder', app.shortcut_key_labels['select_source_folder'])
+        app.capture_key(SimpleNamespace(keysym='??', keycode=49, char='', widget=popup))
+        self.assertIsNone(app.shortcuts['select_source_folder'])
+        self.assertIsNotNone(app.waiting_for_key)
+        self.assertEqual(self.warnings.call_count, 1)
+
+        app._close_shortcuts_popup(popup)
+        app.root.update()
+
+        undo_calls = []
+        orig_undo = app.undo_move
+
+        def spy_undo():
+            undo_calls.append('undo')
+            return orig_undo()
+
+        app.function_map['undo_move'] = spy_undo
+        app.toggle_sorting_mode()
+        app.handle_keypress(SimpleNamespace(char='1', keysym='1', keycode=49))
+        app.root.update()
+        self.assertFalse(self.original.exists())
+        self.assertTrue(self.sorted.exists())
+
+        # Undo pressed while Korean IME is active (keysym='??', keycode=90, char='ㅋ')
+        app.handle_keypress(SimpleNamespace(keysym='??', keycode=90, char='ㅋ'))
+        app.root.update()
+        self.assertEqual(undo_calls, ['undo'])
+        self.assertTrue(self.original.exists())
+        self.assertFalse(self.sorted.exists())
+
+        # Move again and trigger undo in English mode (must execute once, not twice)
+        app.toggle_sorting_mode()
+        app.handle_keypress(SimpleNamespace(char='1', keysym='1', keycode=49))
+        app.root.update()
+        self.assertTrue(self.sorted.exists())
+
+        app.root.focus_force()
+        app.root.update()
+        app.root.event_generate('<KeyPress-z>', keysym='z')
+        app.root.update()
+        self.assertEqual(undo_calls, ['undo', 'undo'])
+        self.assertTrue(self.original.exists())
+        self.assertFalse(self.sorted.exists())
+
+    def test_modifier_keys_ignored_and_system_keys_rejected_during_capture(self):
+        app = self._new_app()
+        app.set_shortcuts()
+        popup = self._get_popup(app.root)
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
+
+        # Bare modifier keys are silently ignored without warning
+        modifier_events = [
+            SimpleNamespace(keysym='Shift_L', keycode=16, char='', widget=popup),
+            SimpleNamespace(keysym='Control_L', keycode=17, char='', widget=popup),
+            SimpleNamespace(keysym='Alt_L', keycode=18, char='', widget=popup),
+            SimpleNamespace(keysym='Win_L', keycode=91, char='', widget=popup),
+            SimpleNamespace(keysym='Super_L', keycode=91, char='', widget=popup),
+            SimpleNamespace(keysym='Meta_L', keycode=18, char='', widget=popup),
+            SimpleNamespace(keysym='??', keycode=16, char='', widget=popup),
+        ]
+        for event in modifier_events:
+            self.assertEqual(app.capture_key(event), 'break')
+            self.assertIsNone(app.shortcuts['undo_move'])
+            self.assertIsNotNone(app.waiting_for_key)
+        self.assertEqual(self.warnings.call_count, 0)
+
+        # Universal lock/system/dialog keys and numpad 1-9 are rejected with warning
+        rejected_keys = [
+            'Caps_Lock', 'Num_Lock', 'Scroll_Lock',
+            'Escape', 'Tab', 'Return', 'KP_Enter',
+            'Print', 'Pause', 'Menu', 'App',
+            'KP_1', 'KP_9',
+        ]
+        for key_sym in rejected_keys:
+            result = app.capture_key(SimpleNamespace(keysym=key_sym, char='', widget=popup))
+            self.assertEqual(result, 'break')
+            self.assertIsNone(app.shortcuts['undo_move'])
+            self.assertIsNotNone(app.waiting_for_key)
+        self.assertEqual(self.warnings.call_count, len(rejected_keys))
+
+        # Common allowed keys like BackSpace and F2 still bind and save cleanly
+        popup.focus_force()
+        app.root.update()
+        popup.event_generate('<KeyPress-BackSpace>', keysym='BackSpace')
+        app.root.update()
+        self.assertEqual(app.shortcuts['undo_move'], 'BackSpace')
+        self.assertEqual(app.shortcut_key_labels['undo_move'].cget('text'), '현재 단축키: BackSpace')
+
+        app.wait_for_key(popup, 'toggle_sorting_mode', app.shortcut_key_labels['toggle_sorting_mode'])
+        popup.focus_force()
+        app.root.update()
+        popup.event_generate('<KeyPress-F2>', keysym='F2')
+        app.root.update()
+        self.assertEqual(app.shortcuts['toggle_sorting_mode'], 'F2')
+        saved = json.loads(Path(app.get_settings_path()).read_text(encoding='utf-8'))
+        self.assertEqual(saved['shortcuts']['undo_move'], 'BackSpace')
+        self.assertEqual(saved['shortcuts']['toggle_sorting_mode'], 'F2')
+
+    def test_load_settings_ignores_non_bindable_system_and_modifier_keys(self):
+        settings_path = self.appdata / 'PhotoSorter' / 'settings.json'
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_data = {
+            'source_folder': '',
+            'destination_folders': {},
+            'shortcuts': {
+                'select_source_folder': 'Control_L',
+                'select_all_destination_folders': 'Caps_Lock',
+                'select_specific_destination_folders': 'Return',
+                'set_shortcuts': 'Tab',
+                'toggle_sorting_mode': 'KP_1',
+                'undo_move': 'BackSpace',
+            },
+            'selected_sort_option': '파일 이름 오름차순',
+        }
+        settings_path.write_text(json.dumps(settings_data, ensure_ascii=False), encoding='utf-8')
+
+        app = self._new_app()
+        self.assertIsNone(app.shortcuts['select_source_folder'])
+        self.assertIsNone(app.shortcuts['select_all_destination_folders'])
+        self.assertIsNone(app.shortcuts['select_specific_destination_folders'])
+        self.assertIsNone(app.shortcuts['set_shortcuts'])
+        self.assertIsNone(app.shortcuts['toggle_sorting_mode'])
+        self.assertEqual(app.shortcuts['undo_move'], 'BackSpace')
+
+        for blocked in ('Control_L', 'Caps_Lock', 'Return', 'Tab', 'KP_1'):
+            self.assertFalse(app.root.bind_all(f'<KeyPress-{blocked}>'))
+        self.assertTrue(app.root.bind_all('<KeyPress-BackSpace>'))
+
+        app.set_shortcuts()
+        self._get_popup(app.root)
+        self.assertEqual(app.shortcut_key_labels['undo_move'].cget('text'), '현재 단축키: BackSpace')
+        for fn in (
+            'select_source_folder',
+            'select_all_destination_folders',
+            'select_specific_destination_folders',
+            'set_shortcuts',
+            'toggle_sorting_mode',
+        ):
+            self.assertEqual(app.shortcut_key_labels[fn].cget('text'), '현재 단축키: 없음')
+
+
+class PreviewOrientationTests(unittest.TestCase):
+    def setUp(self):
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        base = Path(workspace.name)
+        self.appdata = base / 'settings'
+        self.source = base / 'source'
+        self.destination = base / 'destination'
+        self.source.mkdir()
+        self.destination.mkdir()
+
+        self.enterContext(patch.dict(os.environ, {'APPDATA': str(self.appdata)}))
+        self.enterContext(patch('photo_sorter.messagebox.showerror'))
+        self.enterContext(patch('photo_sorter.messagebox.showinfo'))
+
+    @staticmethod
+    def close_root(root):
+        try:
+            exists = root.winfo_exists()
+        except tk.TclError:
+            exists = False
+        if not exists:
+            return
+        root.unbind('<Configure>')
+        for callback in root.tk.splitlist(root.tk.call('after', 'info')):
+            root.after_cancel(callback)
+        root.destroy()
+
+    def _new_app(self):
+        root = tk.Tk()
+        self.addCleanup(self.close_root, root)
+        root.geometry('800x600+-2000+-2000')
+        root.update_idletasks()
+        return PhotoSorterApp(root)
+
+    @staticmethod
+    def _make_asymmetric(width, height):
+        img = Image.new('RGB', (width, height))
+        pixels = img.load()
+        for y in range(height):
+            for x in range(width):
+                if y < height // 2 and x < width // 2:
+                    pixels[x, y] = (255, 0, 0)
+                elif y < height // 2 and x >= width // 2:
+                    pixels[x, y] = (0, 255, 0)
+                elif y >= height // 2 and x < width // 2:
+                    pixels[x, y] = (0, 0, 255)
+                else:
+                    pixels[x, y] = (255, 255, 0)
+        return img
+
+    @staticmethod
+    def _save_exif_jpeg(path, visual_img, orientation):
+        if orientation == 1:
+            stored = visual_img
+        elif orientation == 3:
+            stored = visual_img.transpose(Image.Transpose.ROTATE_180)
+        elif orientation == 6:
+            stored = visual_img.transpose(Image.Transpose.ROTATE_90)
+        elif orientation == 8:
+            stored = visual_img.transpose(Image.Transpose.ROTATE_270)
+        else:
+            raise ValueError(orientation)
+        exif = Image.Exif()
+        exif[274] = orientation
+        stored.save(path, format='JPEG', quality=95, exif=exif.tobytes())
+
+    @staticmethod
+    def _inspect_preview(photo_image):
+        pil = ImageTk.getimage(photo_image).convert('RGB')
+        w, h = pil.size
+        palette = {
+            'R': (255, 0, 0),
+            'G': (0, 255, 0),
+            'B': (0, 0, 255),
+            'Y': (255, 255, 0),
+        }
+
+        def nearest(rgb):
+            return min(palette, key=lambda name: sum((a - b) ** 2 for a, b in zip(rgb, palette[name])))
+
+        corners = {
+            'TL': nearest(pil.getpixel((w // 4, h // 4))),
+            'TR': nearest(pil.getpixel((3 * w // 4, h // 4))),
+            'BL': nearest(pil.getpixel((w // 4, 3 * h // 4))),
+            'BR': nearest(pil.getpixel((3 * w // 4, 3 * h // 4))),
+        }
+        return w, h, corners
+
+    def test_preview_orientation_and_aspect_ratio_without_modifying_originals(self):
+        cases = [
+            ('1_plain_landscape.jpg', 160, 80, None, 2.0),
+            ('2_plain_portrait.jpg', 80, 160, None, 0.5),
+            ('3_exif_ori1.jpg', 160, 80, 1, 2.0),
+            ('4_exif_ori3.jpg', 160, 80, 3, 2.0),
+            ('5_exif_ori6.jpg', 80, 160, 6, 0.5),
+            ('6_exif_ori8.jpg', 80, 160, 8, 0.5),
+        ]
+        original_bytes = {}
+        original_orientations = {}
+        for filename, vw, vh, ori, _ in cases:
+            path = self.source / filename
+            img = self._make_asymmetric(vw, vh)
+            if ori is None:
+                img.save(path, format='JPEG', quality=95)
+            else:
+                self._save_exif_jpeg(path, img, ori)
+            original_bytes[filename] = path.read_bytes()
+            with Image.open(path) as raw:
+                original_orientations[filename] = raw.getexif().get(274)
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(self.destination)}
+        app.load_photos()
+        app.root.update()
+
+        expected_corners = {'TL': 'R', 'TR': 'G', 'BL': 'B', 'BR': 'Y'}
+        for idx, (filename, vw, vh, _, expected_ratio) in enumerate(cases):
+            app.current_photo_index = idx
+            app.display_photo()
+            app.root.update()
+
+            w, h, corners = self._inspect_preview(app.photo_image)
+            if expected_ratio > 1.0:
+                self.assertGreater(w, h, filename)
+            else:
+                self.assertGreater(h, w, filename)
+            self.assertAlmostEqual(w / h, expected_ratio, delta=0.05, msg=filename)
+            self.assertEqual(corners, expected_corners, filename)
+
+            path = self.source / filename
+            self.assertEqual(path.read_bytes(), original_bytes[filename], filename)
+            with Image.open(path) as raw_after:
+                self.assertEqual(raw_after.getexif().get(274), original_orientations[filename], filename)
+
+        # Ensure displayed EXIF file is not locked on Windows and moves byte-for-byte intact
+        ori6_index = app.photo_list.index('5_exif_ori6.jpg')
+        app.current_photo_index = ori6_index
+        app.display_photo()
+        app.root.update()
+        app.move_photo(1)
+        app.root.update()
+        moved_path = self.destination / '5_exif_ori6.jpg'
+        self.assertTrue(moved_path.exists())
+        self.assertEqual(moved_path.read_bytes(), original_bytes['5_exif_ori6.jpg'])
+
+    def test_window_resize_preserves_exif_orientation_and_aspect_ratio(self):
+        target = self.source / 'portrait_ori6.jpg'
+        self._save_exif_jpeg(target, self._make_asymmetric(80, 160), 6)
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.load_photos()
+        app.root.update()
+
+        observed_sizes = []
+        for gw, gh in [(800, 500), (320, 680), (900, 420)]:
+            previous_image = app.photo_image
+            app.root.geometry(f'{gw}x{gh}+-2000+-2000')
+            app.root.update()
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                app.root.update()
+                if app.resize_job is None or app.photo_image is not previous_image:
+                    # Wait past the 200ms debounce so the resize redraw definitely completed
+                    if app.photo_image is not previous_image:
+                        break
+                time.sleep(0.02)
+
+            # Pump slightly more in case multiple <Configure> events rescheduled the 200ms job
+            end_settle = time.monotonic() + 0.25
+            while time.monotonic() < end_settle:
+                app.root.update()
+                time.sleep(0.02)
+
+            frame_w = app.image_frame.winfo_width()
+            frame_h = app.image_frame.winfo_height()
+            w, h, corners = self._inspect_preview(app.photo_image)
+            observed_sizes.append((w, h))
+            self.assertLessEqual(w, frame_w + 1)
+            self.assertLessEqual(h, frame_h + 1)
+            self.assertGreater(h, w)
+            self.assertAlmostEqual(w / h, 0.5, delta=0.05)
+            self.assertEqual(corners, {'TL': 'R', 'TR': 'G', 'BL': 'B', 'BR': 'Y'})
+
+        self.assertGreaterEqual(len(set(observed_sizes)), 2)
