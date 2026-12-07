@@ -1,14 +1,23 @@
-import { invoke } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import type {
   AppSettings,
   InitAppPayload,
+  MediaKind,
   MoveRecord,
   PhotoMetaResponse,
   PresetApplyResult,
   ScanFolderPayload,
   StartupSource,
 } from './types';
+
+export function isVideoFilename(name: string): boolean {
+  return /\.(mp4|mov|m4v|webm)$/i.test(name);
+}
+
+export function buildVideoUrl(filePath: string): string {
+  return convertFileSrc(filePath, 'video');
+}
 
 export const api = {
   initApp: () => invoke<InitAppPayload>('init_app'),
@@ -49,6 +58,7 @@ export async function pickFolderDialog(title: string, defaultPath?: string | nul
 }
 
 export interface CachedPhotoUrl {
+  mediaKind: MediaKind;
   url: string;
   width: number;
   height: number;
@@ -76,7 +86,7 @@ export class ObjectUrlCache {
 
   set(path: string, entry: CachedPhotoUrl): void {
     const prev = this.map.get(path);
-    if (prev && prev.url !== entry.url) {
+    if (prev && prev.url !== entry.url && prev.url.startsWith('blob:')) {
       this.revokeFn(prev.url);
     }
     this.map.delete(path);
@@ -86,7 +96,7 @@ export class ObjectUrlCache {
       if (!oldest) break;
       const oldEntry = this.map.get(oldest);
       this.map.delete(oldest);
-      if (oldEntry) {
+      if (oldEntry && oldEntry.url.startsWith('blob:')) {
         this.revokeFn(oldEntry.url);
       }
     }
@@ -96,13 +106,17 @@ export class ObjectUrlCache {
     const prev = this.map.get(path);
     if (prev) {
       this.map.delete(path);
-      this.revokeFn(prev.url);
+      if (prev.url.startsWith('blob:')) {
+        this.revokeFn(prev.url);
+      }
     }
   }
 
   clear(): void {
     for (const entry of this.map.values()) {
-      this.revokeFn(entry.url);
+      if (entry.url.startsWith('blob:')) {
+        this.revokeFn(entry.url);
+      }
     }
     this.map.clear();
   }

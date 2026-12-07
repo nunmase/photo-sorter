@@ -23,6 +23,8 @@ export type ShortcutAction =
   | 'peek_prev'
   | 'peek_next';
 
+export type MediaKind = 'image' | 'video';
+
 export type FeedbackTone = 'ok' | 'info' | 'err' | 'secondary';
 
 export interface StartupSource {
@@ -69,6 +71,7 @@ export interface ScanFolderPayload {
 }
 
 export interface PhotoMetaResponse {
+  media_kind: MediaKind;
   width: number;
   height: number;
   mime: string;
@@ -89,10 +92,12 @@ export interface WorkspaceSnapshot {
 
 export interface PeekInfo {
   mode: PeekKind;
+  mediaKind: MediaKind;
   path: string;
   name: string;
   badgeTags?: string;
   dimensions: [number, number] | null;
+  durationSec?: number | null;
   folderLabel?: string;
   index?: number;
 }

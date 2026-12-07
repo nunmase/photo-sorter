@@ -1,5 +1,5 @@
 use crate::cli::clean_path_string;
-use crate::fs_ops::{is_heif_extension, is_raw_extension};
+use crate::fs_ops::{is_heif_extension, is_raw_extension, is_video_extension};
 use chrono::NaiveDateTime;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
@@ -23,6 +23,7 @@ pub struct RenderedPhoto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhotoMetaResponse {
+    pub media_kind: String,
     pub width: u32,
     pub height: u32,
     pub mime: String,
@@ -120,7 +121,8 @@ impl PhotoCacheState {
 
         for raw_path in paths {
             let path = Path::new(&raw_path);
-            if !path.is_file() {
+            let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if is_video_extension(filename) || !path.is_file() {
                 continue;
             }
             let Ok(key) = CacheKey::from_path(path) else {
@@ -304,6 +306,11 @@ fn read_exif_taken_ts_from_exif(exif: &exif::Exif) -> Option<i64> {
 }
 
 pub fn get_taken_date_timestamp(path: &Path) -> Option<i64> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if is_video_extension(name) {
+        return None;
+    }
+
     if let Ok(file) = fs::File::open(path) {
         let mut reader = std::io::BufReader::new(file);
         if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
@@ -313,7 +320,6 @@ pub fn get_taken_date_timestamp(path: &Path) -> Option<i64> {
         }
     }
 
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if is_raw_extension(name) {
         let raw_bytes = fs::read(path).ok()?;
         let jpeg = extract_embedded_jpeg(&raw_bytes)?;
@@ -731,5 +737,66 @@ mod tests {
             .unwrap();
         let decoded = decode_via_windows_wic(&png_bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (36, 24));
+    }
+
+    #[test]
+    fn detects_heif_irot_box_before_mdat() {
+        let before_mdat = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00meta....irot....mdat....";
+        assert!(has_heif_irot_box(before_mdat));
+
+        let after_mdat = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00meta....mdat....irot....";
+        assert!(!has_heif_irot_box(after_mdat));
+    }
+
+    #[test]
+    fn raw_embedded_jpeg_preserves_orientation_and_exif_date() {
+        let tmp = tempdir().unwrap();
+        let mut base_jpg = Vec::new();
+        let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(120, 80, Rgb([30, 90, 180]));
+        img.write_to(&mut Cursor::new(&mut base_jpg), ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(&base_jpg[..2], b"\xFF\xD8");
+
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II*\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes()); // IFD0 count = 2
+        // Entry 1: Orientation (0x0112), SHORT(3), count=1, value=6
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&6u16.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        // Entry 2: DateTime (0x0132), ASCII(2), count=20, offset=38
+        tiff.extend_from_slice(&0x0132u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&20u32.to_le_bytes());
+        tiff.extend_from_slice(&38u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+        tiff.extend_from_slice(b"2026:11:24 15:04:05\0");
+
+        let mut jpg_with_exif = Vec::new();
+        jpg_with_exif.extend_from_slice(b"\xFF\xD8\xFF\xE1");
+        let seg_len = (2 + 6 + tiff.len()) as u16;
+        jpg_with_exif.extend_from_slice(&seg_len.to_be_bytes());
+        jpg_with_exif.extend_from_slice(b"Exif\0\0");
+        jpg_with_exif.extend_from_slice(&tiff);
+        jpg_with_exif.extend_from_slice(&base_jpg[2..]);
+
+        let mut dng_payload = b"II*\x00\x08\x00\x00\x00".to_vec();
+        dng_payload.extend_from_slice(&[0u8; 40]);
+        dng_payload.extend_from_slice(&jpg_with_exif);
+        let dng_path = tmp.path().join("PORTRAIT_RAW.dng");
+        fs::write(&dng_path, &dng_payload).unwrap();
+
+        // Orientation 6 swaps 120x80 -> 80x120 in meta
+        let rendered = prepare_photo_for_display(&dng_path).unwrap();
+        assert_eq!((rendered.width, rendered.height), (80, 120));
+
+        // Taken date should resolve from embedded JPEG EXIF
+        let ts = get_taken_date_timestamp(&dng_path).unwrap();
+        let expected = parse_taken_date_str("2026:11:24 15:04:05").unwrap();
+        assert_eq!(ts, expected);
     }
 }

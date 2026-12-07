@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "PhotoSorter",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "identifier": "io.github.nunmase.photosorter",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "사진 분류 프로그램 2.1",
+        "title": "사진 분류 프로그램 2.2",
         "width": 1080,
         "height": 720,
         "minWidth": 520,
@@ -23,7 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost video: http://video.localhost; img-src 'self' blob: data:; media-src 'self' blob: video: http://video.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'"
     }
   },
   "bundle": {

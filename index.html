@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>사진 분류 프로그램 2.1</title>
+    <title>사진 분류 프로그램 2.2</title>
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
@@ -47,6 +47,23 @@
           </p>
         </div>
         <img id="stage-img" class="stage-img hidden" alt="미리보기 사진" draggable="false" />
+        <video
+          id="stage-video"
+          class="stage-video hidden"
+          muted
+          loop
+          playsinline
+          controls
+          preload="metadata"
+        ></video>
+        <div id="stage-video-fallback" class="stage-video-fallback hidden">
+          <div id="video-fallback-title" class="video-fallback-title"></div>
+          <p id="video-fallback-body" class="video-fallback-body"></p>
+        </div>
+        <div id="zoom-pill" class="zoom-pill hidden">
+          <span id="zoom-label">100%</span>
+          <button id="btn-zoom-reset" class="zoom-reset-btn" type="button">맞춤</button>
+        </div>
       </main>
 
       <footer class="bottom-chrome">

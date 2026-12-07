@@ -1,5 +1,10 @@
-import { getCurrentWindow, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/window';
-import { api, ObjectUrlCache, pickFolderDialog } from './api';
+import {
+  availableMonitors,
+  getCurrentWindow,
+  PhysicalPosition,
+  PhysicalSize,
+} from '@tauri-apps/api/window';
+import { api, buildVideoUrl, isVideoFilename, ObjectUrlCache, pickFolderDialog } from './api';
 import { baseName, ModalController } from './modals';
 import {
   emptyShortcuts,
@@ -14,6 +19,7 @@ import type {
   AppSettings,
   FeedbackTone,
   FolderPreset,
+  MediaKind,
   MoveRecord,
   PeekInfo,
   PeekKind,
@@ -21,11 +27,32 @@ import type {
   StartupSource,
   WorkspaceSnapshot,
 } from './types';
+import { computeRestoredWindowRect, type MonitorRect } from './windowGeometry';
+import {
+  clampZoomOffsets,
+  computeOneToOneScale,
+  FIT_ZOOM_STATE,
+  formatZoomLabel,
+  zoomAroundPoint,
+  type ZoomState,
+} from './zoom';
 
 function joinPath(folder: string, filename: string): string {
   if (!folder) return filename;
   const sep = folder.endsWith('\\') || folder.endsWith('/') ? '' : '\\';
   return `${folder}${sep}${filename}`;
+}
+
+function formatDuration(sec: number | null | undefined): string {
+  if (sec == null || !Number.isFinite(sec) || sec < 0) return '';
+  const total = Math.round(sec);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
 class PhotoSorterController {
@@ -43,9 +70,21 @@ class PhotoSorterController {
 
   private photoList: string[] = [];
   private currentPhotoIndex = 0;
+  private currentMediaKind: MediaKind = 'image';
   private currentPhotoDimensions: [number, number] | null = null;
+  private currentVideoDurationSec: number | null = null;
   private currentPhotoBadgeTags = '';
   private currentPhotoSidecars: string[] = [];
+  private videoMuted = true;
+  private activeVideoPath: string | null = null;
+  private zoomState: ZoomState = { ...FIT_ZOOM_STATE };
+  private isDraggingZoom = false;
+  private dragPointerId: number | null = null;
+  private dragStartX = 0;
+  private dragStartY = 0;
+  private dragOriginOffsetX = 0;
+  private dragOriginOffsetY = 0;
+
   private moveHistoryCount = 0;
   private lastMovedRecord: MoveRecord | null = null;
   private previousWorkspace: WorkspaceSnapshot | null = null;
@@ -70,8 +109,16 @@ class PhotoSorterController {
     modeBadge: document.getElementById('mode-badge') as HTMLSpanElement,
     infoLabel: document.getElementById('info-label') as HTMLSpanElement,
     photoMetaLabel: document.getElementById('photo-meta-label') as HTMLSpanElement,
+    stage: document.getElementById('stage') as HTMLElement,
     emptyState: document.getElementById('empty-state') as HTMLDivElement,
     stageImg: document.getElementById('stage-img') as HTMLImageElement,
+    stageVideo: document.getElementById('stage-video') as HTMLVideoElement,
+    stageVideoFallback: document.getElementById('stage-video-fallback') as HTMLDivElement,
+    videoFallbackTitle: document.getElementById('video-fallback-title') as HTMLDivElement,
+    videoFallbackBody: document.getElementById('video-fallback-body') as HTMLParagraphElement,
+    zoomPill: document.getElementById('zoom-pill') as HTMLDivElement,
+    zoomLabel: document.getElementById('zoom-label') as HTMLSpanElement,
+    btnZoomReset: document.getElementById('btn-zoom-reset') as HTMLButtonElement,
     destBar: document.getElementById('dest-bar') as HTMLDivElement,
     feedbackLabel: document.getElementById('feedback-label') as HTMLSpanElement,
     historyLabel: document.getElementById('history-label') as HTMLSpanElement,
@@ -238,14 +285,32 @@ class PhotoSorterController {
     try {
       const win = getCurrentWindow();
       if (geom) {
-        const m = /^(\d+)x(\d+)([+-]\d+)([+-]\d+)$/.exec(geom.trim());
-        if (m) {
-          const w = Math.max(520, Math.min(Number(m[1]), window.screen.availWidth - 40));
-          const h = Math.max(400, Math.min(Number(m[2]), window.screen.availHeight - 60));
-          const x = Math.max(0, Math.min(Number(m[3]), window.screen.availWidth - w));
-          const y = Math.max(0, Math.min(Number(m[4]), window.screen.availHeight - h));
-          await win.setSize(new PhysicalSize(w, h));
-          await win.setPosition(new PhysicalPosition(x, y));
+        let monitorRects: MonitorRect[] = [];
+        try {
+          const mons = await availableMonitors();
+          monitorRects = mons.map((m) => ({
+            x: m.position.x,
+            y: m.position.y,
+            width: m.size.width,
+            height: m.size.height,
+          }));
+        } catch {
+          // Fall back to browser screen geometry when monitor enumeration is unavailable
+        }
+        if (monitorRects.length === 0) {
+          monitorRects = [
+            {
+              x: 0,
+              y: 0,
+              width: window.screen.availWidth || 1920,
+              height: window.screen.availHeight || 1040,
+            },
+          ];
+        }
+        const rect = computeRestoredWindowRect(geom, monitorRects);
+        if (rect) {
+          await win.setSize(new PhysicalSize(rect.width, rect.height));
+          await win.setPosition(new PhysicalPosition(rect.x, rect.y));
         }
       }
       if (winState === 'zoomed') {
@@ -276,7 +341,7 @@ class PhotoSorterController {
     this.el.btnUndo.addEventListener('click', () => void this.undoMove());
     this.el.btnSort.addEventListener('click', () => void this.toggleSortingMode());
 
-    window.addEventListener('keydown', (e) => void this.handleKeyDown(e));
+    window.addEventListener('keydown', (e) => void this.handleKeyDown(e), { capture: true });
     window.addEventListener('keyup', (e) => void this.handleKeyUp(e));
     window.addEventListener('blur', () => {
       if (this.stateMachine.activePeek !== null) {
@@ -284,7 +349,12 @@ class PhotoSorterController {
       }
     });
 
+    this.bindStageInteractions();
+
     window.addEventListener('resize', () => {
+      if (!this.zoomState.isFit) {
+        this.resetZoom();
+      }
       if (this.resizeTimer !== null) {
         window.clearTimeout(this.resizeTimer);
       }
@@ -303,6 +373,7 @@ class PhotoSorterController {
         }
       });
       void win.onCloseRequested(async () => {
+        this.releaseVideoElement();
         await this.captureWindowGeometry();
         await this.persistSettings();
         this.urlCache.clear();
@@ -312,11 +383,202 @@ class PhotoSorterController {
     }
   }
 
+  private canZoomStageImage(): boolean {
+    return (
+      this.currentMediaKind === 'image' &&
+      !this.el.stageImg.classList.contains('hidden') &&
+      !this.modals.isOpen() &&
+      !this.stateMachine.isBusy &&
+      this.stateMachine.activePeek === null
+    );
+  }
+
+  private resetZoom(): void {
+    this.zoomState = { ...FIT_ZOOM_STATE };
+    this.isDraggingZoom = false;
+    this.dragPointerId = null;
+    this.applyZoomTransform();
+  }
+
+  private applyZoomTransform(): void {
+    if (
+      this.zoomState.isFit ||
+      this.currentMediaKind !== 'image' ||
+      this.el.stageImg.classList.contains('hidden')
+    ) {
+      this.el.stageImg.style.transform = '';
+      this.el.stage.classList.remove('zoomed', 'zooming-drag');
+      this.el.zoomPill.classList.add('hidden');
+      return;
+    }
+    this.el.stageImg.style.transform = `translate(${this.zoomState.offsetX.toFixed(1)}px, ${this.zoomState.offsetY.toFixed(1)}px) scale(${this.zoomState.scale.toFixed(4)})`;
+    this.el.stage.classList.add('zoomed');
+    this.el.stage.classList.toggle('zooming-drag', this.isDraggingZoom);
+    const natW = this.el.stageImg.naturalWidth || this.currentPhotoDimensions?.[0] || 0;
+    this.el.zoomLabel.textContent = formatZoomLabel(
+      this.zoomState.scale,
+      natW,
+      this.el.stageImg.clientWidth,
+    );
+    this.el.zoomPill.classList.remove('hidden');
+  }
+
+  private bindStageInteractions(): void {
+    this.el.btnZoomReset.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.resetZoom();
+    });
+
+    this.el.stage.addEventListener(
+      'wheel',
+      (e) => {
+        if (!this.canZoomStageImage()) return;
+        e.preventDefault();
+        const rect = this.el.stage.getBoundingClientRect();
+        const cursorX = e.clientX - (rect.left + rect.width / 2);
+        const cursorY = e.clientY - (rect.top + rect.height / 2);
+        const factor = e.deltaY < 0 ? 1.22 : 1 / 1.22;
+        const baseW = this.el.stageImg.clientWidth || rect.width;
+        const baseH = this.el.stageImg.clientHeight || rect.height;
+        this.zoomState = zoomAroundPoint(
+          this.zoomState,
+          this.zoomState.scale * factor,
+          cursorX,
+          cursorY,
+          rect.width,
+          rect.height,
+          baseW,
+          baseH,
+        );
+        this.applyZoomTransform();
+      },
+      { passive: false },
+    );
+
+    this.el.stageImg.addEventListener('dblclick', (e) => {
+      if (!this.canZoomStageImage()) return;
+      e.preventDefault();
+      if (!this.zoomState.isFit) {
+        this.resetZoom();
+        return;
+      }
+      const rect = this.el.stage.getBoundingClientRect();
+      const cursorX = e.clientX - (rect.left + rect.width / 2);
+      const cursorY = e.clientY - (rect.top + rect.height / 2);
+      const baseW = this.el.stageImg.clientWidth || rect.width;
+      const baseH = this.el.stageImg.clientHeight || rect.height;
+      const natW = this.el.stageImg.naturalWidth || this.currentPhotoDimensions?.[0] || 0;
+      const natH = this.el.stageImg.naturalHeight || this.currentPhotoDimensions?.[1] || 0;
+      const targetScale = computeOneToOneScale(natW, natH, baseW, baseH);
+      this.zoomState = zoomAroundPoint(
+        this.zoomState,
+        targetScale,
+        cursorX,
+        cursorY,
+        rect.width,
+        rect.height,
+        baseW,
+        baseH,
+      );
+      this.applyZoomTransform();
+    });
+
+    this.el.stage.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !this.canZoomStageImage() || this.zoomState.isFit) return;
+      if (e.target === this.el.btnZoomReset) return;
+      e.preventDefault();
+      this.isDraggingZoom = true;
+      this.dragPointerId = e.pointerId;
+      this.dragStartX = e.clientX;
+      this.dragStartY = e.clientY;
+      this.dragOriginOffsetX = this.zoomState.offsetX;
+      this.dragOriginOffsetY = this.zoomState.offsetY;
+      try {
+        this.el.stage.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore
+      }
+      this.applyZoomTransform();
+    });
+
+    this.el.stage.addEventListener('pointermove', (e) => {
+      if (!this.isDraggingZoom || e.pointerId !== this.dragPointerId) return;
+      const rect = this.el.stage.getBoundingClientRect();
+      const baseW = this.el.stageImg.clientWidth || rect.width;
+      const baseH = this.el.stageImg.clientHeight || rect.height;
+      const nextX = this.dragOriginOffsetX + (e.clientX - this.dragStartX);
+      const nextY = this.dragOriginOffsetY + (e.clientY - this.dragStartY);
+      const clamped = clampZoomOffsets(
+        this.zoomState.scale,
+        nextX,
+        nextY,
+        rect.width,
+        rect.height,
+        baseW,
+        baseH,
+      );
+      this.zoomState = {
+        ...this.zoomState,
+        offsetX: clamped.offsetX,
+        offsetY: clamped.offsetY,
+      };
+      this.applyZoomTransform();
+    });
+
+    const endDrag = (e: PointerEvent) => {
+      if (!this.isDraggingZoom || e.pointerId !== this.dragPointerId) return;
+      this.isDraggingZoom = false;
+      this.dragPointerId = null;
+      try {
+        this.el.stage.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore
+      }
+      this.applyZoomTransform();
+    };
+    this.el.stage.addEventListener('pointerup', endDrag);
+    this.el.stage.addEventListener('pointercancel', endDrag);
+
+    this.el.stageVideo.addEventListener('loadedmetadata', () => {
+      const vid = this.el.stageVideo;
+      if (!this.activeVideoPath) return;
+      const dims: [number, number] | null =
+        vid.videoWidth > 0 && vid.videoHeight > 0 ? [vid.videoWidth, vid.videoHeight] : null;
+      const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : null;
+      if (this.peekInfo && this.peekInfo.mediaKind === 'video') {
+        if (dims) this.peekInfo.dimensions = dims;
+        this.peekInfo.durationSec = dur;
+        this.renderPhotoMeta();
+      } else if (!this.peekInfo && this.currentMediaKind === 'video') {
+        if (dims) this.currentPhotoDimensions = dims;
+        this.currentVideoDurationSec = dur;
+        this.renderPhotoMeta();
+      }
+    });
+
+    this.el.stageVideo.addEventListener('error', () => {
+      if (!this.activeVideoPath || !this.el.stageVideo.getAttribute('src')) return;
+      if (this.peekInfo && this.peekInfo.mediaKind === 'video') {
+        this.showVideoFallback(this.peekInfo.name, this.peekInfo.badgeTags || '');
+      } else if (this.currentMediaKind === 'video') {
+        const filename = this.photoList[this.currentPhotoIndex] ?? '';
+        this.showVideoFallback(filename, this.currentPhotoBadgeTags);
+      }
+    });
+
+    this.el.stageVideo.addEventListener('volumechange', () => {
+      if (this.activeVideoPath) {
+        this.videoMuted = this.el.stageVideo.muted;
+      }
+    });
+  }
+
   private async applyStartupDrop(resolved: StartupSource): Promise<void> {
     if (!resolved.folder) {
       if (resolved.error) this.setFeedback(resolved.error, 'err');
       return;
     }
+    this.releaseVideoElement();
     this.sourceFolder = resolved.folder;
     const cleared = await this.clearDestinationOverlaps(resolved.folder);
     this.stateMachine.setSorting(false);
@@ -448,13 +710,17 @@ class PhotoSorterController {
 
   private renderPhotoMeta(): void {
     if (this.peekInfo) {
-      const dims = this.peekInfo.dimensions ? `  ·  ${this.peekInfo.dimensions[0]}×${this.peekInfo.dimensions[1]}` : '';
+      const dims = this.peekInfo.dimensions
+        ? `  ·  ${this.peekInfo.dimensions[0]}×${this.peekInfo.dimensions[1]}`
+        : '';
+      const dur = formatDuration(this.peekInfo.durationSec);
+      const durSuffix = dur ? `  ·  ${dur}` : '';
       const badgeTags = this.peekInfo.badgeTags || '';
       const prefix =
         this.peekInfo.mode === 'prev'
           ? `[직전 · ${this.peekInfo.folderLabel}]  ·  `
           : `[다음 · ${(this.peekInfo.index ?? 0) + 1} / ${this.photoList.length}]  ·  `;
-      const full = `${prefix}${this.peekInfo.name}${badgeTags}${dims}`;
+      const full = `${prefix}${this.peekInfo.name}${badgeTags}${dims}${durSuffix}`;
       this.el.photoMetaLabel.textContent = full;
       this.el.photoMetaLabel.title = full;
       this.el.photoMetaLabel.className = `photo-meta-label peek-${this.peekInfo.mode}`;
@@ -466,7 +732,10 @@ class PhotoSorterController {
       const dims = this.currentPhotoDimensions
         ? `  ·  ${this.currentPhotoDimensions[0]}×${this.currentPhotoDimensions[1]}`
         : '';
-      const full = `${this.currentPhotoIndex + 1} / ${this.photoList.length}  ·  ${filename}${this.currentPhotoBadgeTags}${dims}`;
+      const dur =
+        this.currentMediaKind === 'video' ? formatDuration(this.currentVideoDurationSec) : '';
+      const durSuffix = dur ? `  ·  ${dur}` : '';
+      const full = `${this.currentPhotoIndex + 1} / ${this.photoList.length}  ·  ${filename}${this.currentPhotoBadgeTags}${dims}${durSuffix}`;
       const tooltip =
         this.currentPhotoSidecars.length > 0
           ? `${full}  ·  동반 파일: ${this.currentPhotoSidecars.join(', ')}`
@@ -484,7 +753,32 @@ class PhotoSorterController {
   private async loadPhotoUrl(path: string) {
     const cached = this.urlCache.get(path);
     if (cached) return cached;
+    if (isVideoFilename(path)) {
+      const meta = await api.getPhotoMeta(path);
+      const entry = {
+        mediaKind: 'video' as const,
+        url: buildVideoUrl(path),
+        width: 0,
+        height: 0,
+        badgeTags: meta.badge_tags || ' [VIDEO]',
+        sidecars: meta.sidecars || [],
+      };
+      this.urlCache.set(path, entry);
+      return entry;
+    }
     const [meta, bytes] = await Promise.all([api.getPhotoMeta(path), api.getPhotoBytes(path)]);
+    if (meta.media_kind === 'video') {
+      const entry = {
+        mediaKind: 'video' as const,
+        url: buildVideoUrl(path),
+        width: 0,
+        height: 0,
+        badgeTags: meta.badge_tags || ' [VIDEO]',
+        sidecars: meta.sidecars || [],
+      };
+      this.urlCache.set(path, entry);
+      return entry;
+    }
     const binary: ArrayBuffer =
       bytes instanceof ArrayBuffer
         ? bytes
@@ -494,6 +788,7 @@ class PhotoSorterController {
     const blob = new Blob([binary], { type: meta.mime || 'image/jpeg' });
     const url = URL.createObjectURL(blob);
     const entry = {
+      mediaKind: 'image' as const,
       url,
       width: meta.width,
       height: meta.height,
@@ -504,7 +799,43 @@ class PhotoSorterController {
     return entry;
   }
 
+  private releaseVideoElement(): void {
+    this.activeVideoPath = null;
+    this.el.stageVideo.pause();
+    this.el.stageVideo.removeAttribute('src');
+    this.el.stageVideo.load();
+    this.el.stageVideo.classList.add('hidden');
+    this.el.stageVideoFallback.classList.add('hidden');
+  }
+
+  private showVideoFallback(filename: string, badgeTags: string): void {
+    this.el.stageVideo.classList.add('hidden');
+    this.el.videoFallbackTitle.textContent = `${filename}${badgeTags}`;
+    this.el.videoFallbackBody.textContent =
+      '이 동영상 코덱은 브라우저에서 재생할 수 없지만 숫자 키(1~9) 또는 하단 카드로 바로 분류할 수 있습니다.';
+    this.el.stageVideoFallback.classList.remove('hidden');
+  }
+
+  private showVideoInStage(path: string, url: string): void {
+    this.resetZoom();
+    this.el.stageImg.classList.add('hidden');
+    this.el.stageImg.removeAttribute('src');
+    this.el.emptyState.classList.add('hidden');
+    this.el.stageVideoFallback.classList.add('hidden');
+    this.activeVideoPath = path;
+    this.el.stageVideo.muted = this.videoMuted;
+    this.el.stageVideo.src = url;
+    this.el.stageVideo.classList.remove('hidden');
+    void this.el.stageVideo.play().catch(() => {
+      // Autoplay fallback or unsupported codec triggers `error` handler cleanly
+    });
+  }
+
   private showEmptyStage(noSource: boolean): void {
+    this.resetZoom();
+    this.releaseVideoElement();
+    this.currentMediaKind = 'image';
+    this.currentVideoDurationSec = null;
     this.el.stageImg.classList.add('hidden');
     this.el.stageImg.removeAttribute('src');
     this.el.emptyState.classList.remove('hidden');
@@ -522,18 +853,28 @@ class PhotoSorterController {
 
   private async displayCurrentPhoto(): Promise<void> {
     const token = ++this.displayToken;
+    this.resetZoom();
     while (this.currentPhotoIndex < this.photoList.length) {
       const filename = this.photoList[this.currentPhotoIndex];
       const fullPath = joinPath(this.sourceFolder, filename);
       try {
         const entry = await this.loadPhotoUrl(fullPath);
         if (token !== this.displayToken) return;
-        this.currentPhotoDimensions = [entry.width, entry.height];
+        this.currentMediaKind = entry.mediaKind;
         this.currentPhotoBadgeTags = entry.badgeTags;
         this.currentPhotoSidecars = entry.sidecars;
-        this.el.stageImg.src = entry.url;
-        this.el.stageImg.classList.remove('hidden');
-        this.el.emptyState.classList.add('hidden');
+        if (entry.mediaKind === 'video') {
+          this.currentPhotoDimensions = null;
+          this.currentVideoDurationSec = null;
+          this.showVideoInStage(fullPath, entry.url);
+        } else {
+          this.releaseVideoElement();
+          this.currentVideoDurationSec = null;
+          this.currentPhotoDimensions = [entry.width, entry.height];
+          this.el.stageImg.src = entry.url;
+          this.el.stageImg.classList.remove('hidden');
+          this.el.emptyState.classList.add('hidden');
+        }
         this.renderChrome();
         this.schedulePreload();
         return;
@@ -541,18 +882,20 @@ class PhotoSorterController {
         this.currentPhotoIndex += 1;
         if (this.currentPhotoIndex >= this.photoList.length) {
           this.currentPhotoDimensions = null;
+          this.currentVideoDurationSec = null;
           this.currentPhotoBadgeTags = '';
           this.currentPhotoSidecars = [];
           this.stateMachine.setSorting(false);
           this.showEmptyStage(!this.sourceFolder);
           this.renderChrome();
-          await this.modals.openNotice('오류', '유효한 이미지 파일을 찾을 수 없습니다.');
+          await this.modals.openNotice('오류', '유효한 이미지 또는 동영상 파일을 찾을 수 없습니다.');
           return;
         }
       }
     }
 
     this.currentPhotoDimensions = null;
+    this.currentVideoDurationSec = null;
     this.currentPhotoBadgeTags = '';
     this.currentPhotoSidecars = [];
     this.showEmptyStage(!this.sourceFolder);
@@ -564,10 +907,13 @@ class PhotoSorterController {
     for (const offset of [1, 2]) {
       const idx = this.currentPhotoIndex + offset;
       if (idx >= 0 && idx < this.photoList.length && this.sourceFolder) {
-        candidates.push(joinPath(this.sourceFolder, this.photoList[idx]));
+        const name = this.photoList[idx];
+        if (!isVideoFilename(name)) {
+          candidates.push(joinPath(this.sourceFolder, name));
+        }
       }
     }
-    if (this.lastMovedRecord?.dest_path) {
+    if (this.lastMovedRecord?.dest_path && !isVideoFilename(this.lastMovedRecord.filename)) {
       candidates.push(this.lastMovedRecord.dest_path);
     }
     if (candidates.length > 0) {
@@ -616,6 +962,7 @@ class PhotoSorterController {
     if (!folder) return;
 
     await this.endPeek(false);
+    this.releaseVideoElement();
     this.stateMachine.setSorting(false);
     this.urlCache.clear();
     void api.clearPhotoCache();
@@ -756,7 +1103,11 @@ class PhotoSorterController {
     if (!destFolder) return;
 
     const filename = this.photoList[this.currentPhotoIndex];
+    const srcFullPath = joinPath(this.sourceFolder, filename);
     const destName = baseName(destFolder);
+    this.resetZoom();
+    this.releaseVideoElement();
+    this.urlCache.delete(srcFullPath);
     this.stateMachine.startBusy('move');
     this.renderChrome();
     this.setFeedback(`이동 중: ${filename} → [${slot}] ${destName}`, 'info');
@@ -780,7 +1131,7 @@ class PhotoSorterController {
       }
     } catch (err) {
       this.stateMachine.endBusy();
-      this.renderChrome();
+      await this.displayCurrentPhoto();
       this.setFeedback(`이동 실패: ${filename}`, 'err');
       await this.modals.openNotice('이동 오류', String(err));
     }
@@ -798,12 +1149,15 @@ class PhotoSorterController {
       return;
     }
 
+    this.resetZoom();
+    this.releaseVideoElement();
     this.stateMachine.startBusy('undo');
     this.renderChrome();
     this.setFeedback('직전 이동 복원 중...', 'info');
 
     try {
       const restored = await api.undoMove();
+      this.urlCache.delete(restored.dest_path);
       this.stateMachine.endBusy();
       this.moveHistoryCount = Math.max(0, this.moveHistoryCount - 1);
       this.lastMovedRecord = await api.getLastMoved().catch(() => null);
@@ -816,15 +1170,13 @@ class PhotoSorterController {
         const insertAt = Math.min(this.currentPhotoIndex, this.photoList.length);
         this.currentPhotoIndex = insertAt;
         this.photoList.splice(insertAt, 0, restored.filename);
-        await this.displayCurrentPhoto();
-      } else {
-        this.renderChrome();
       }
+      await this.displayCurrentPhoto();
       const sidecarSuffix = this.formatSidecarSuffix(restored.sidecar_names);
       this.setFeedback(`실행 취소됨: ${restored.filename}${sidecarSuffix} 복원`, 'info');
     } catch (err) {
       this.stateMachine.endBusy();
-      this.renderChrome();
+      await this.displayCurrentPhoto();
       this.setFeedback('실행 취소 실패', 'err');
       await this.modals.openNotice('실행 취소 오류', String(err));
     }
@@ -858,6 +1210,7 @@ class PhotoSorterController {
       try {
         const entry = await this.loadPhotoUrl(last.dest_path);
         if (!this.stateMachine.startPeek('prev')) return;
+        this.resetZoom();
         let folderLabel = baseName(last.dest_folder);
         for (const k of Object.keys(this.destinationFolders)) {
           if (await api.checkSamePath(this.destinationFolders[k], last.dest_folder)) {
@@ -869,19 +1222,26 @@ class PhotoSorterController {
         this.peekTriggerCode = triggerCode;
         this.peekInfo = {
           mode: 'prev',
+          mediaKind: entry.mediaKind,
           path: last.dest_path,
           name: last.filename,
           badgeTags: entry.badgeTags,
-          dimensions: [entry.width, entry.height],
+          dimensions: entry.mediaKind === 'video' ? null : [entry.width, entry.height],
+          durationSec: null,
           folderLabel,
         };
-        this.el.stageImg.src = entry.url;
-        this.el.stageImg.classList.remove('hidden');
-        this.el.emptyState.classList.add('hidden');
+        if (entry.mediaKind === 'video') {
+          this.showVideoInStage(last.dest_path, entry.url);
+        } else {
+          this.releaseVideoElement();
+          this.el.stageImg.src = entry.url;
+          this.el.stageImg.classList.remove('hidden');
+          this.el.emptyState.classList.add('hidden');
+        }
         this.renderChrome();
-        this.setFeedback('직전 분류 사진 비교 중 · 키를 떼면 현재 사진으로 돌아옵니다', 'info');
+        this.setFeedback('직전 분류 항목 비교 중 · 키를 떼면 현재 항목으로 돌아옵니다', 'info');
       } catch {
-        this.setFeedback('직전 분류 사진을 불러올 수 없습니다', 'err');
+        this.setFeedback('직전 분류 항목을 불러올 수 없습니다', 'err');
       }
       return;
     }
@@ -896,21 +1256,29 @@ class PhotoSorterController {
       try {
         const entry = await this.loadPhotoUrl(nextPath);
         if (!this.stateMachine.startPeek('next')) return;
+        this.resetZoom();
         this.prePeekFeedback = [...this.lastFeedback];
         this.peekTriggerCode = triggerCode;
         this.peekInfo = {
           mode: 'next',
+          mediaKind: entry.mediaKind,
           path: nextPath,
           name: nextName,
           badgeTags: entry.badgeTags,
-          dimensions: [entry.width, entry.height],
+          dimensions: entry.mediaKind === 'video' ? null : [entry.width, entry.height],
+          durationSec: null,
           index: idx,
         };
-        this.el.stageImg.src = entry.url;
-        this.el.stageImg.classList.remove('hidden');
-        this.el.emptyState.classList.add('hidden');
+        if (entry.mediaKind === 'video') {
+          this.showVideoInStage(nextPath, entry.url);
+        } else {
+          this.releaseVideoElement();
+          this.el.stageImg.src = entry.url;
+          this.el.stageImg.classList.remove('hidden');
+          this.el.emptyState.classList.add('hidden');
+        }
         this.renderChrome();
-        this.setFeedback('다음 예정 사진 비교 중 · 키를 떼면 현재 사진으로 돌아옵니다', 'info');
+        this.setFeedback('다음 예정 항목 비교 중 · 키를 떼면 현재 항목으로 돌아옵니다', 'info');
         return;
       } catch {
         continue;
@@ -961,6 +1329,7 @@ class PhotoSorterController {
     mode: 'keep' | 'reset_preset' | 'reset_settings',
   ): Promise<void> {
     await this.endPeek(false);
+    this.releaseVideoElement();
     this.urlCache.clear();
     void api.clearPhotoCache();
     this.previousWorkspace = {
@@ -1007,6 +1376,7 @@ class PhotoSorterController {
       destination_folders: { ...this.destinationFolders },
     };
     await this.endPeek(false);
+    this.releaseVideoElement();
     this.urlCache.clear();
     void api.clearPhotoCache();
     this.stateMachine.setSorting(false);
@@ -1028,11 +1398,15 @@ class PhotoSorterController {
       this.notifyBusy();
       return;
     }
+    if (e.target instanceof HTMLSelectElement) {
+      return;
+    }
 
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const code = resolveCaptureCode(e);
       if (code === 'KeyZ' || e.key.toLowerCase() === 'z' || e.keyCode === 90) {
         e.preventDefault();
+        e.stopPropagation();
         await this.undoMove();
       }
       return;
@@ -1042,11 +1416,20 @@ class PhotoSorterController {
     if (e.code === 'Escape' || e.key === 'Escape') {
       if (this.stateMachine.mode === 'peeking') {
         e.preventDefault();
+        e.stopPropagation();
         await this.endPeek(true);
+        return;
+      }
+      if (!this.zoomState.isFit) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.resetZoom();
+        this.setFeedback('확대 보기를 해제했습니다 (원본 맞춤)', 'info');
         return;
       }
       if (this.stateMachine.isSorting) {
         e.preventDefault();
+        e.stopPropagation();
         this.stateMachine.setSorting(false);
         this.renderChrome();
         this.setFeedback('분류 대기 상태로 전환했습니다 (Esc)', 'secondary');
@@ -1056,6 +1439,7 @@ class PhotoSorterController {
 
     if (e.code === 'F5' && !Object.values(this.shortcuts).includes('F5')) {
       e.preventDefault();
+      e.stopPropagation();
       await this.refreshCurrentFolder();
       return;
     }
@@ -1063,6 +1447,7 @@ class PhotoSorterController {
     const peekMatch = resolvePeekActionFromEvent(e, this.shortcuts);
     if (peekMatch) {
       e.preventDefault();
+      e.stopPropagation();
       if (!e.repeat) {
         await this.startPeek(peekMatch.kind, peekMatch.triggerCode);
       }
@@ -1071,6 +1456,7 @@ class PhotoSorterController {
 
     const digit = resolveDigitFromEvent(e);
     if (this.stateMachine.isSorting && digit !== null) {
+      e.stopPropagation();
       if (!this.stateMachine.canClassify()) {
         e.preventDefault();
         this.setFeedback('비교 미리보기 키를 뗀 뒤 분류하세요', 'info');
@@ -1084,12 +1470,30 @@ class PhotoSorterController {
     }
 
     const code = resolveCaptureCode(e);
+    if (
+      code === 'Space' &&
+      this.currentMediaKind === 'video' &&
+      this.stateMachine.activePeek === null &&
+      !this.el.stageVideo.classList.contains('hidden') &&
+      !Object.values(this.shortcuts).includes('Space')
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (this.el.stageVideo.paused) {
+        void this.el.stageVideo.play().catch(() => {});
+      } else {
+        this.el.stageVideo.pause();
+      }
+      return;
+    }
+
     if (!code || !this.stateMachine.canExecuteGlobalShortcut()) return;
     const matchedAction = (Object.keys(this.shortcuts) as ShortcutAction[]).find(
       (act) => act !== 'peek_prev' && act !== 'peek_next' && this.shortcuts[act] === code,
     );
     if (matchedAction) {
       e.preventDefault();
+      e.stopPropagation();
       await this.executeAction(matchedAction);
     }
   }

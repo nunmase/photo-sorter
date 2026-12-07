@@ -1,10 +1,10 @@
-# 사진 분류 프로그램 2.1
+# 사진 분류 프로그램 2.2
 
-행사 사진이나 대량의 이미지를 한 장씩 원래 방향·비율로 크게 보면서 숫자 키(`1`~`9`) 한 번으로 지정 폴더에 즉시 분류하는 Windows 데스크톱 앱입니다.
+행사 사진이나 대량의 이미지·동영상을 한 장씩 원래 방향·비율로 크게 보면서 숫자 키(`1`~`9`) 한 번으로 지정 폴더에 즉시 분류하는 Windows 데스크톱 앱입니다.
 
-> `2.0`부터 `main` 브랜치는 **Tauri v2 + Rust + WebView2** 네이티브 빌드(단일 실행 파일)로 전환되었으며, **`2.1`**에서 순수 Rust RAW 내장 JPEG 추출·Windows WIC HEIC 디코딩·아이폰 라이브 포토(`.MOV`/`.AAE`) 묶음 분류까지 단일 `.exe`에 통합되었습니다. Python 에디션(`1.7`)은 [`python` 브랜치](https://github.com/nunmase/photo-sorter/tree/python) 및 [v1.7 포터블 릴리스](https://github.com/nunmase/photo-sorter/releases/tag/v1.7)에서 별도 유지됩니다.
+> `2.0`부터 `main` 브랜치는 **Tauri v2 + Rust + WebView2** 네이티브 빌드(단일 `.exe`, 약 `6.3 MB`)로 전환되었으며, `2.1`의 순수 Rust RAW·Windows WIC HEIC·라이브 포토(`.MOV`/`.AAE`) 묶음 분류에 이어 **`2.2`**에서 무잠금 Range 스트리밍 단독 동영상 분류, 100% 초점 확대·팬, 멀티모니터 음수 좌표 창 복원까지 단일 실행 파일에 통합되었습니다. Python 에디션(`1.7`)은 [`python` 브랜치](https://github.com/nunmase/photo-sorter/tree/python) 및 [v1.7 포터블 릴리스](https://github.com/nunmase/photo-sorter/releases/tag/v1.7)에서 별도 유지됩니다.
 
-![사진 분류 프로그램 1.5](./docs/history/v1.5_2026-12.png)
+![사진 분류 프로그램 2.2](./docs/history/v2.2_2026-12.png)
 
 ## 만든 목적
 
@@ -26,7 +26,12 @@
 - **홀드 비교 미리보기 & 보조 단축키 (`1.55`)**: `←` 방향키(직전 분류 사진) 또는 `→` 방향키(다음 예정 사진)를 **누르고 있는 동안에만** 화면을 바꿔 현재 사진과 빠르게 비교하고, 키를 떼면 원래 위치·상태로 즉시 복귀합니다. 비교 중 실수로 분류되는 것을 막아 주며, 최근 렌더 캐시로 깜빡임 없이 전환되고, **단축키** 설정에서 넘패드 `0`(`Ins`)·`.`(`Del`) 등 한 손 작업용 보조 비교 키를 추가로 지정할 수 있습니다(`←`/`→` 기본 키는 예약 유지).
 - **CLI 경로 실행·상태 머신·모듈 구조 (`1.6`)**: 실행 인자(`PhotoSorter.exe "D:\행사사진"`)로 폴더나 특정 사진 파일을 직접 지정해 바로 열 수 있으며, `Idle`·`Sorting`·`Moving`·`Peeking`·`Modal` 상태 머신으로 동작 상태를 엄격히 격리합니다.
 - **Tauri v2 + Rust 네이티브 재작성 (`2.0`)**: Python 런타임 의존 없는 경량 단일 `.exe`·HiDPI 선명한 UI·OS 탐색기 폴더/사진 드래그 앤 드롭 열기를 지원합니다. Rust 백엔드가 이미지 바이트를 먼저 메모리에 읽고 OS 핸들을 즉시 닫은 뒤(`WinError 32` 방지) 백그라운드 워커로 다음 사진과 직전 이동 사진을 프리로드하며, `rayon` 병렬 EXIF 날짜 정렬 및 직렬 비동기 이동·복원 큐(`Moving` 상태 입력 잠금)로 대량 분류 시에도 UI가 멈추지 않습니다.
-- **순수 Rust RAW·Windows WIC HEIC·라이브 포토 묶음 분류 (`2.1`)**: ProRAW/DSLR RAW(`.dng`·`.cr2`·`.cr3`·`.nef`·`.arw`·`.raf`·`.orf`·`.rw2`·`.pef`·`.srw`)는 순수 Rust 파서(`extract_embedded_jpeg`)로 내장 JPEG 미리보기를 재인코드 없이 즉시 표시합니다. 아이폰 최소 호환성(`.heic`·`.heif`)은 C++ FFI 없이 Windows 기본 WIC 코덱(Microsoft Store 무료 `HEIF 이미지 확장`)으로 디코드(`irot` 중복 회전 방지 포함)하며, 동명 `.MOV`·`.AAE` 동반 파일은 `[LIVE]`/`[LIVE+AAE]`/`[RAW]` 배지 표시와 함께 원자적 묶음 이동·롤백·일괄 실행 취소를 지원합니다(단독 `.MOV` 동영상은 미표시·미이동).
+- **순수 Rust RAW·Windows WIC HEIC·라이브 포토 묶음 분류 (`2.1`)**: ProRAW/DSLR RAW(`.dng`·`.cr2`·`.cr3`·`.nef`·`.arw`·`.raf`·`.orf`·`.rw2`·`.pef`·`.srw`)는 순수 Rust 파서(`extract_embedded_jpeg`)로 내장 JPEG 미리보기를 재인코드 없이 즉시 표시합니다. 아이폰 최소 호환성(`.heic`·`.heif`)은 C++ FFI 없이 Windows 기본 WIC 코덱(Microsoft Store 무료 `HEIF 이미지 확장`)으로 디코드(`irot` 중복 회전 방지 포함)하며, 동명 `.MOV`·`.AAE` 동반 파일은 `[LIVE]`/`[LIVE+AAE]`/`[RAW]` 배지 표시와 함께 원자적 묶음 이동·롤백·일괄 실행 취소를 지원합니다.
+- **무잠금 단독 동영상 분류·초점 확대·멀티모니터 복원 (`2.2`)**:
+  - **단독 동영상 분류 (라이브 포토 공존)**: `.mp4`·`.mov`·`.m4v`·`.webm` 단독 동영상은 `[VIDEO]` 배지·해상도·재생 길이(`m:ss`)·음소거 루프 미리보기(미지원 코덱은 안전 폴백 안내 후 즉시 `1~9` 분류 가능)를 제공하며, 사진과 파일명이 겹치는 `.MOV`는 기존처럼 아이폰 라이브 포토 동반 파일로 묶여 중복 나열되지 않습니다. 자체 `video://` 커스텀 프로토콜이 HTTP `Range` 청크마다 OS 파일 핸들을 즉시 닫고 이동 직전 `<video>` 소스를 비워 Windows `WinError 32` 잠금을 원천 차단합니다(`Space` 일시정지/재생 지원).
+  - **100% 초점/표정 확인 확대 & 팬**: 사진 위에서 마우스 휠 확대/축소, 더블클릭(`원본 맞춤 ↔ 1:1 100%`), 드래그 팬을 지원하며 우측 상단 배지(`맞춤` 버튼)로 현재 배율을 확인합니다. 다음 사진 이동·비교 미리보기·`Esc` 시 확대 상태가 자동 초기화되어 빠른 분류 리듬을 해치지 않습니다(`Esc`는 확대 중일 때 분류 중지보다 확대 해제를 우선 처리).
+  - **멀티모니터 음수 좌표 창 위치 복원**: `availableMonitors()` 기반 교차 영역 판정으로 주 모니터 왼쪽(`x < 0`)이나 위쪽(`y < 0`) 보조 모니터 위치도 끊기지 않고 복원하며, 모니터 분리 시 주 모니터 중앙으로 안전 폴백합니다.
+  - **엣지케이스 자동화 테스트 강화**: 교차 드라이브 스테이징(`move_via_staging`)·읽기 전용 원본 잠금 롤백 정리·동명 디렉터리 및 심볼릭 링크 충돌 비파괴 검증·HTTP `Range` 파서 테스트를 백엔드 단위 테스트에 포함했습니다.
 
 - **정렬 및 설정 호환**: 파일 이름(대소문자 무시 자연 정렬)·수정 날짜·EXIF 촬영 날짜(오름차순/내림차순, HEIC/RAW 내장 썸네일 EXIF 포함)를 지원하며, 기존 `%APPDATA%\PhotoSorter\settings.json`(레거시 단축키 포함)을 그대로 이어받습니다.
 
@@ -50,15 +55,18 @@ npx tauri build --no-bundle
 
 - **Rust 백엔드 (`src-tauri/src/`)**:
   - `cli.rs`: 실행 인자·드래그 앤 드롭 경로 정규화
-  - `fs_ops.rs`: 덮어쓰기 방지 묶음 이동(`move_bundle_without_overwrite`)·사이드카(`.MOV`/`.AAE`) 탐지·교차 드라이브 임시 스테이징·자연 정렬·프리셋 검증·`rayon` 병렬 정렬
-  - `image_ops.rs`: 순수 Rust RAW 내장 JPEG 추출(`extract_embedded_jpeg`)·Windows WIC HEIC/HEIF 디코드(`decode_via_windows_wic`)·EXIF 방향/촬영 날짜 추출·CMYK/TIFF 트랜스코딩·메모리 우선 읽기 LRU 캐시(`PhotoCacheState`)·백그라운드 프리로드
+  - `fs_ops.rs`: 덮어쓰기 방지 묶음 이동(`move_bundle_without_overwrite`)·사이드카(`.MOV`/`.AAE`) vs 단독 동영상 판별·교차 드라이브 임시 스테이징(`move_via_staging`)·읽기 전용 롤백·자연 정렬·프리셋 검증·`rayon` 병렬 정렬
+  - `image_ops.rs`: 순수 Rust RAW 내장 JPEG 추출(`extract_embedded_jpeg`)·Windows WIC HEIC/HEIF 디코드(`decode_via_windows_wic`)·EXIF 방향/촬영 날짜 추출·CMYK/TIFF 트랜스코딩·메모리 우선 읽기 LRU 캐시(`PhotoCacheState`)·백그라운드 프리로드(동영상 제외)
+  - `video_protocol.rs`: HTTP `Range`(`206 Partial Content`) 무잠금 비동기 `video://` 스트리밍 및 허용 폴더 검증
   - `settings.rs`: `%APPDATA%\PhotoSorter\settings.json` 원자적 저장 및 손상 백업 복구
   - `commands.rs` / `lib.rs`: 비동기 직렬 파일 작업 잠금(`file_op_lock`) 및 Tauri v2 IPC 커맨드
 - **프론트엔드 (`src/`, TypeScript + Vite)**:
   - `state.ts`: 유한 상태 머신(`idle`·`sorting`·`moving`·`peeking`·`modal` + 모달 스택)
   - `shortcuts.ts`: 물리 키 코드(`KeyboardEvent.code`) 기반 한글 IME 독립 단축키/넘패드/레거시 `settings.json` 변환
+  - `zoom.ts`: 커서 기준 확대·팬 오프셋 제한·1:1(`100%`) 배율 계산
+  - `windowGeometry.ts`: 멀티모니터 음수 좌표 창 복원 및 모니터 분리 폴백
   - `modals.ts`: 분류 폴더·프리셋·단축키 캡처·키보드 재분류·`Esc` 취소 가능 경고 모달
-  - `main.ts` / `api.ts`: Blob ObjectURL LRU 캐시·홀드 비교·드래그 앤 드롭·창 위치/크기 복원
+  - `main.ts` / `api.ts`: Blob ObjectURL LRU 캐시·`<video>` 재생/폴백·초점 확대/팬·홀드 비교·드래그 앤 드롭·창 위치/크기 복원
 
 ## 사용법
 
@@ -71,7 +79,7 @@ npx tauri build --no-bundle
 
 ## 버전별 소스
 
-2.1은 C++ FFI 없이 순수 Rust RAW 내장 JPEG 우선 추출, Windows WIC 네이티브 HEIC/HEIF 디코딩(`Microsoft.HEIFImageExtension`), 아이폰 라이브 포토(`.MOV`·`.AAE`) 배지·원자적 묶음 이동·실행 취소를 단일 Tauri 실행 파일에 통합한 최신 메인 버전입니다. 2.0은 `1.6` 공통 기준선(`Idle`·`Sorting`·`Moving`·`Peeking`·`Modal` 상태 머신, CLI 인자 실행, 모듈화 설계) 위에 Tauri v2 + Rust 네이티브 백엔드와 WebView2 HiDPI UI로 전면 재작성한 메인 버전이며, OS 드래그 앤 드롭·Rust 멀티스레드 프리로드·직렬 비동기 이동/복원·병렬 EXIF 정렬을 단일 실행 파일로 제공합니다. 1.7(`python` 브랜치 기준점)은 `HEIC`/`HEIF` 및 ProRAW·DSLR `RAW` 내장 JPEG 우선 추출, 아이폰 라이브 포토(`.MOV`·`.AAE`) 동반 파일 배지·원자적 묶음 이동·실행 취소, 메모리 우선 읽기 기반 멀티스레드 프리로드, `Moving` 상태 비동기 이동·복원 워커 큐를 도입한 Python 에디션 완성 버전입니다. 1.6은 Python/Tauri 공통 기준선으로 실행 인자(폴더·특정 파일 바로 열기), 명시적 유한 상태 머신(`Idle`·`Sorting`·`Peeking`·`Modal`), 역할별 모듈 분리(`sorter/` 패키지)를 구축한 버전입니다. 1.55는 `←`(직전 분류 사진)·`→`(다음 예정 사진) 홀드 비교 미리보기와 넘패드 `0/Ins`·`./Del` 등 보조 비교 단축키 설정, 비교 중 오분류 차단 및 렌더 캐시를 추가한 버전입니다. 1.54는 기본 `Ctrl+Z`·`F5`·분류 중 `Esc` 대기 전환·단축키 입력 대기 중 `Esc` 취소·숫자키패드 분류·창 크기/위치 기억·팝업 중앙 배치·자연 파일명 정렬·`.tif`/`.jfif` 지원 등 데스크톱 앱 공통 규약을 적용하고, 원자적 설정 저장·손상 `settings.json` 백업 복구·EXIF 파일 핸들 누수 수정·손상 이미지 반복 스킵 및 원본=분류 자기 지정 차단 등 백엔드 안정성을 보강한 버전입니다. 1.53은 원본 폴더 재선택 시 상위 폴더에서 시작하고, 동적 하위 폴더 프리셋(0~9개)과 하단 카드 우클릭·단축키 기반 키보드 재분류 흐름 및 직전 구성 복귀, 하단 카드 휠클릭 연결 해제 및 `Esc` 취소 가능한 경고 확인 모달을 추가한 버전입니다. 1.52는 픽셀 폭 기반 동적 경로·라벨 축약, 호버 툴팁, 좁은 창 툴바/칩 바 자동 줄바꿈, 팝업 버튼 밀림 방지 등 반응형 UI를 개선한 버전입니다. 1.51은 분류 폴더·일괄 선택 시 현재 원본 폴더에서 시작(`initialdir`)하도록 개선하고 상단 `일괄 선택` 버튼을 `분류 폴더 선택` 팝업 하단으로 옮긴 버전입니다. 1.5는 기존 핵심 동작을 유지한 채 다크 스튜디오 UI, 진행률·해상도 메타 바, 하단 `1~9` 폴더 칩 바, 툴바 전체 단축키 표기, 개별 슬롯 비우기 및 단축키 해제를 도입한 버전입니다. 1.4는 1.31을 바탕으로 실행 취소 단축키 저장·표기와 EXIF 사진 방향 미리보기 버그를 수정한 버전입니다. 2024년 배포본 1.0~1.3은 각각 CPython 3.13.0으로 컴파일해 해당 실행파일의 바이트코드와 소스 위치 정보가 일치하는지 확인했습니다.
+2.2는 `2.1`의 순수 Rust RAW·Windows WIC HEIC·라이브 포토 묶음 분류 위에 무잠금 HTTP `Range` 스트리밍 기반 단독 동영상(`.mp4`·`.mov`·`.m4v`·`.webm`) 분류, 100% 초점 확인 확대·팬, 멀티모니터 음수 좌표 창 복원, 및 교차 드라이브·읽기 전용·심볼릭 링크 엣지케이스 자동화 테스트를 더한 최신 메인 버전입니다. 2.1은 C++ FFI 없이 순수 Rust RAW 내장 JPEG 우선 추출, Windows WIC 네이티브 HEIC/HEIF 디코딩(`Microsoft.HEIFImageExtension`), 아이폰 라이브 포토(`.MOV`·`.AAE`) 배지·원자적 묶음 이동·실행 취소를 단일 Tauri 실행 파일에 통합한 버전입니다. 2.0은 `1.6` 공통 기준선(`Idle`·`Sorting`·`Moving`·`Peeking`·`Modal` 상태 머신, CLI 인자 실행, 모듈화 설계) 위에 Tauri v2 + Rust 네이티브 백엔드와 WebView2 HiDPI UI로 전면 재작성한 메인 버전이며, OS 드래그 앤 드롭·Rust 멀티스레드 프리로드·직렬 비동기 이동/복원·병렬 EXIF 정렬을 단일 실행 파일로 제공합니다. 1.7(`python` 브랜치 기준점)은 `HEIC`/`HEIF` 및 ProRAW·DSLR `RAW` 내장 JPEG 우선 추출, 아이폰 라이브 포토(`.MOV`·`.AAE`) 동반 파일 배지·원자적 묶음 이동·실행 취소, 메모리 우선 읽기 기반 멀티스레드 프리로드, `Moving` 상태 비동기 이동·복원 워커 큐를 도입한 Python 에디션 완성 버전입니다. 1.6은 Python/Tauri 공통 기준선으로 실행 인자(폴더·특정 파일 바로 열기), 명시적 유한 상태 머신(`Idle`·`Sorting`·`Peeking`·`Modal`), 역할별 모듈 분리(`sorter/` 패키지)를 구축한 버전입니다. 1.55는 `←`(직전 분류 사진)·`→`(다음 예정 사진) 홀드 비교 미리보기와 넘패드 `0/Ins`·`./Del` 등 보조 비교 단축키 설정, 비교 중 오분류 차단 및 렌더 캐시를 추가한 버전입니다. 1.54는 기본 `Ctrl+Z`·`F5`·분류 중 `Esc` 대기 전환·단축키 입력 대기 중 `Esc` 취소·숫자키패드 분류·창 크기/위치 기억·팝업 중앙 배치·자연 파일명 정렬·`.tif`/`.jfif` 지원 등 데스크톱 앱 공통 규약을 적용하고, 원자적 설정 저장·손상 `settings.json` 백업 복구·EXIF 파일 핸들 누수 수정·손상 이미지 반복 스킵 및 원본=분류 자기 지정 차단 등 백엔드 안정성을 보강한 버전입니다. 1.53은 원본 폴더 재선택 시 상위 폴더에서 시작하고, 동적 하위 폴더 프리셋(0~9개)과 하단 카드 우클릭·단축키 기반 키보드 재분류 흐름 및 직전 구성 복귀, 하단 카드 휠클릭 연결 해제 및 `Esc` 취소 가능한 경고 확인 모달을 추가한 버전입니다. 1.52는 픽셀 폭 기반 동적 경로·라벨 축약, 호버 툴팁, 좁은 창 툴바/칩 바 자동 줄바꿈, 팝업 버튼 밀림 방지 등 반응형 UI를 개선한 버전입니다. 1.51은 분류 폴더·일괄 선택 시 현재 원본 폴더에서 시작(`initialdir`)하도록 개선하고 상단 `일괄 선택` 버튼을 `분류 폴더 선택` 팝업 하단으로 옮긴 버전입니다. 1.5는 기존 핵심 동작을 유지한 채 다크 스튜디오 UI, 진행률·해상도 메타 바, 하단 `1~9` 폴더 칩 바, 툴바 전체 단축키 표기, 개별 슬롯 비우기 및 단축키 해제를 도입한 버전입니다. 1.4는 1.31을 바탕으로 실행 취소 단축키 저장·표기와 EXIF 사진 방향 미리보기 버그를 수정한 버전입니다. 2024년 배포본 1.0~1.3은 각각 CPython 3.13.0으로 컴파일해 해당 실행파일의 바이트코드와 소스 위치 정보가 일치하는지 확인했습니다.
 
 | 버전 | 주요 기능 |
 | --- | --- |
@@ -91,8 +99,9 @@ npx tauri build --no-bundle
 | [1.7](https://github.com/nunmase/photo-sorter/tree/v1.7) | HEIC·RAW(내장 JPEG 우선) 지원, 라이브 포토(`.MOV`/`.AAE`) 배지·묶음 이동·실행 취소, 백그라운드 프리로드 및 `Moving` 비동기 워커 큐 (`python` 브랜치 기준) |
 | [2.0](https://github.com/nunmase/photo-sorter/tree/v2.0) | Tauri v2 + Rust 네이티브 재작성(단일 `.exe`, WebView2 HiDPI 다크 UI, 드래그 앤 드롭, 병렬 EXIF·백그라운드 프리로드·직렬 비동기 이동 큐, `1.6` 기능 계승) |
 | [2.1](https://github.com/nunmase/photo-sorter/tree/v2.1) | 순수 Rust RAW 내장 JPEG 우선 추출, Windows WIC 네이티브 HEIC/HEIF 디코딩, 라이브 포토(`.MOV`·`.AAE`) 배지 및 원자적 묶음 이동·실행 취소 |
+| [2.2](https://github.com/nunmase/photo-sorter/tree/v2.2) | 무잠금 HTTP `Range` 스트리밍 단독 동영상(`.mp4`/`.mov`/`.m4v`/`.webm`) 분류(라이브 포토 공존), 100% 초점 확대·팬, 멀티모니터 음수 좌표 복원, 엣지케이스 백엔드 테스트 |
 
-> [버전별 화면 변천사 (1.0~1.5)](docs/history/README.md) — 제작 시기(연월)와 예시 스크린샷 모음
+> [버전별 화면 변천사 (1.0~2.2)](docs/history/README.md) — 제작 시기(연월)와 예시 스크린샷 모음
 
 ## 테스트
 

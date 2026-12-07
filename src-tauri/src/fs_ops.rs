@@ -16,6 +16,8 @@ pub const RAW_EXTENSIONS: &[&str] = &[
     "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "pef", "srw",
 ];
 
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "webm"];
+
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jfif", "png", "gif", "bmp", "tif", "tiff", "webp",
     "heic", "heif",
@@ -215,6 +217,19 @@ pub fn is_heif_extension(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub fn is_video_extension(name: &str) -> bool {
+    lower_extension(name)
+        .map(|ext| VIDEO_EXTENSIONS.contains(&ext.as_str()))
+        .unwrap_or(false)
+}
+
+pub fn video_mime_for_filename(name: &str) -> &'static str {
+    match lower_extension(name).as_deref() {
+        Some("webm") => "video/webm",
+        _ => "video/mp4",
+    }
+}
+
 pub fn is_supported_photo_filename(name: &str) -> bool {
     if name.starts_with('.') {
         return false;
@@ -222,6 +237,13 @@ pub fn is_supported_photo_filename(name: &str) -> bool {
     lower_extension(name)
         .map(|ext| SUPPORTED_EXTENSIONS.contains(&ext.as_str()))
         .unwrap_or(false)
+}
+
+pub fn is_supported_video_filename(name: &str) -> bool {
+    if name.starts_with('.') {
+        return false;
+    }
+    is_video_extension(name)
 }
 
 pub fn find_photo_sidecars(source_folder: &Path, photo_filename: &str) -> Vec<String> {
@@ -241,6 +263,7 @@ pub fn find_photo_sidecars(source_folder: &Path, photo_filename: &str) -> Vec<St
         return Vec::new();
     };
 
+    let primary_is_video = is_video_extension(photo_filename);
     let mut matches = Vec::new();
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
@@ -250,18 +273,22 @@ pub fn find_photo_sidecars(source_folder: &Path, photo_filename: &str) -> Vec<St
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        if name.starts_with('.') || name.eq_ignore_ascii_case(photo_filename) {
             continue;
         }
         let Some(stem) = Path::new(&name).file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !stem.eq_ignore_ascii_case(target_stem) {
+        if !stem.eq_ignore_ascii_case(target_stem)
+            && stem.to_lowercase() != target_stem.to_lowercase()
+        {
             continue;
         }
-        let is_sidecar = lower_extension(&name)
-            .map(|ext| SIDECAR_EXTENSIONS.contains(&ext.as_str()))
-            .unwrap_or(false);
+        let is_sidecar = match lower_extension(&name).as_deref() {
+            Some("aae") => true,
+            Some("mov") => !primary_is_video && SIDECAR_EXTENSIONS.contains(&"mov"),
+            _ => false,
+        };
         if is_sidecar {
             matches.push(name);
         }
@@ -272,12 +299,16 @@ pub fn find_photo_sidecars(source_folder: &Path, photo_filename: &str) -> Vec<St
 
 pub fn format_photo_badge_tags(photo_filename: &str, sidecar_names: &[String]) -> String {
     let mut tags: Vec<&'static str> = Vec::new();
-    if is_raw_extension(photo_filename) {
+    let is_video = is_video_extension(photo_filename);
+    if is_video {
+        tags.push("VIDEO");
+    } else if is_raw_extension(photo_filename) {
         tags.push("RAW");
     }
-    let has_mov = sidecar_names
-        .iter()
-        .any(|s| s.to_ascii_lowercase().ends_with(".mov"));
+    let has_mov = !is_video
+        && sidecar_names
+            .iter()
+            .any(|s| s.to_ascii_lowercase().ends_with(".mov"));
     let has_aae = sidecar_names
         .iter()
         .any(|s| s.to_ascii_lowercase().ends_with(".aae"));
@@ -298,7 +329,8 @@ pub fn format_photo_badge_tags(photo_filename: &str, sidecar_names: &[String]) -
 pub fn list_photo_files(folder_path: &Path) -> Result<Vec<String>, String> {
     let entries = fs::read_dir(folder_path)
         .map_err(|e| format!("폴더를 읽지 못했습니다: {}", e))?;
-    let mut result = Vec::new();
+    let mut photos = Vec::new();
+    let mut videos = Vec::new();
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -308,7 +340,33 @@ pub fn list_photo_files(folder_path: &Path) -> Result<Vec<String>, String> {
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if is_supported_photo_filename(&name) {
-            result.push(name);
+            photos.push(name);
+        } else if is_supported_video_filename(&name) {
+            videos.push(name);
+        }
+    }
+
+    let photo_stems: HashSet<String> = photos
+        .iter()
+        .filter_map(|p| {
+            Path::new(p)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_lowercase())
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut result = photos;
+    for vid in videos {
+        let is_live_mov = lower_extension(&vid).as_deref() == Some("mov")
+            && Path::new(&vid)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_lowercase())
+                .is_some_and(|stem| photo_stems.contains(&stem));
+        if !is_live_mov {
+            result.push(vid);
         }
     }
     Ok(result)
@@ -393,66 +451,108 @@ where
     }
 }
 
-pub fn move_without_overwrite(source_path: &Path, destination_path: &Path) -> Result<(), String> {
+fn clear_readonly_if_needed(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn validate_move_endpoints(source_path: &Path, destination_path: &Path) -> Result<(), String> {
     if fs::symlink_metadata(destination_path).is_ok() {
         return Err(format!(
             "같은 이름의 파일 또는 폴더가 있습니다.\n{}",
             destination_path.display()
         ));
     }
-    if fs::symlink_metadata(source_path).is_err() {
-        return Err(format!(
+    let src_meta = fs::symlink_metadata(source_path).map_err(|_| {
+        format!(
             "원본 파일을 찾을 수 없습니다.\n{}",
+            source_path.display()
+        )
+    })?;
+    if src_meta.is_dir() {
+        return Err(format!(
+            "폴더는 이동할 수 없습니다.\n{}",
             source_path.display()
         ));
     }
+    Ok(())
+}
 
-    match fs::rename(source_path, destination_path) {
-        Ok(()) => return Ok(()),
-        Err(err) => {
-            let raw = err.raw_os_error();
-            let is_cross_device = err.kind() == std::io::ErrorKind::CrossesDevices
-                || raw == Some(17)
-                || raw == Some(18);
-            if !is_cross_device {
-                return Err(format!("파일 이동 중 오류가 발생했습니다: {}", err));
-            }
-        }
-    }
+pub(crate) fn move_via_staging(source_path: &Path, destination_path: &Path) -> Result<(), String> {
+    validate_move_endpoints(source_path, destination_path)?;
 
-    let dest_folder = destination_path.parent().unwrap_or_else(|| Path::new("."));
+    let dest_folder = destination_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let temp_dir = Builder::new()
         .prefix(".ps_tmp_")
         .tempdir_in(dest_folder)
         .map_err(|e| format!("임시 스테이징 폴더를 만들 수 없습니다: {}", e))?;
     let staged_path = temp_dir.path().join("photo");
 
-    fs::copy(source_path, &staged_path)
-        .map_err(|e| format!("파일 복사 중 오류가 발생했습니다: {}", e))?;
+    if let Err(err) = fs::copy(source_path, &staged_path) {
+        clear_readonly_if_needed(&staged_path);
+        return Err(format!("파일 복사 중 오류가 발생했습니다: {}", err));
+    }
 
     if fs::symlink_metadata(destination_path).is_ok() {
+        clear_readonly_if_needed(&staged_path);
         return Err(format!(
             "같은 이름의 파일 또는 폴더가 있습니다.\n{}",
             destination_path.display()
         ));
     }
 
-    fs::rename(&staged_path, destination_path)
-        .map_err(|e| format!("대상 파일 확정 중 오류가 발생했습니다: {}", e))?;
+    if let Err(err) = fs::rename(&staged_path, destination_path) {
+        clear_readonly_if_needed(&staged_path);
+        return Err(format!("대상 파일 확정 중 오류가 발생했습니다: {}", err));
+    }
 
     if let Err(err) = fs::remove_file(source_path) {
-        if let Ok(meta) = fs::symlink_metadata(destination_path) {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(destination_path, perms);
-            }
-        }
+        clear_readonly_if_needed(destination_path);
         let _ = fs::remove_file(destination_path);
         return Err(format!("원본 파일 정리 중 오류가 발생했습니다: {}", err));
     }
 
     Ok(())
+}
+
+pub fn move_without_overwrite(source_path: &Path, destination_path: &Path) -> Result<(), String> {
+    validate_move_endpoints(source_path, destination_path)?;
+
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..6 {
+        match fs::rename(source_path, destination_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let raw = err.raw_os_error();
+                let is_cross_device = err.kind() == std::io::ErrorKind::CrossesDevices
+                    || raw == Some(17)
+                    || raw == Some(18);
+                if is_cross_device {
+                    return move_via_staging(source_path, destination_path);
+                }
+                #[cfg(windows)]
+                if raw == Some(32) && attempt < 5 {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    continue;
+                }
+                return Err(format!("파일 이동 중 오류가 발생했습니다: {}", err));
+            }
+        }
+    }
+
+    Err(format!(
+        "파일 이동 중 오류가 발생했습니다: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
 }
 
 pub fn move_bundle_without_overwrite(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
@@ -603,17 +703,20 @@ mod tests {
         fs::write(&sc_aae, b"aae").unwrap();
         fs::write(&solo_mov, b"solo").unwrap();
 
-        // Standalone .MOV is never listed as a sortable photo
-        assert_eq!(list_photo_files(&src).unwrap(), vec!["IMG_1234.HEIC"]);
+        // Standalone .MOV is listed, while Live Photo .mov paired with IMG_1234.HEIC is not double-listed
+        let listed = list_photo_files(&src).unwrap();
+        assert_eq!(listed, vec!["IMG_1234.HEIC", "CLIP_9999.MOV"]);
 
         let sidecars = find_photo_sidecars(&src, "IMG_1234.HEIC");
         assert_eq!(sidecars, vec!["IMG_1234.AAE", "img_1234.mov"]);
+        assert!(find_photo_sidecars(&src, "CLIP_9999.MOV").is_empty());
         assert_eq!(format_photo_badge_tags("plain.jpg", &[]), "");
         assert_eq!(format_photo_badge_tags("IMG_1234.HEIC", &sidecars), " [LIVE+AAE]");
         assert_eq!(
             format_photo_badge_tags("RAW_01.dng", &["raw_01.mov".to_string()]),
             " [RAW · LIVE]"
         );
+        assert_eq!(format_photo_badge_tags("CLIP_9999.MOV", &[]), " [VIDEO]");
 
         let pairs = vec![
             (main_heic.clone(), dst.join("IMG_1234.HEIC")),
@@ -637,5 +740,159 @@ mod tests {
         assert!(dst.join("img_1234.mov").exists());
         assert!(dst.join("IMG_1234.AAE").exists());
         assert!(solo_mov.exists());
+    }
+
+    #[test]
+    fn standalone_videos_coexist_with_live_photos() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(src.join("LIVE_100.HEIC"), b"heic").unwrap();
+        fs::write(src.join("LIVE_100.MOV"), b"live-mov").unwrap();
+        fs::write(src.join("LIVE_100.AAE"), b"live-aae").unwrap();
+        fs::write(src.join("CLIP_200.mp4"), b"mp4").unwrap();
+        fs::write(src.join("CLIP_200.mov"), b"mov-same-stem-as-video").unwrap();
+        fs::write(src.join("CLIP_300.m4v"), b"m4v").unwrap();
+        fs::write(src.join("CLIP_400.webm"), b"webm").unwrap();
+        fs::write(src.join(".hidden.mp4"), b"dotfile").unwrap();
+
+        let mut listed = list_photo_files(&src).unwrap();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![
+                "CLIP_200.mov",
+                "CLIP_200.mp4",
+                "CLIP_300.m4v",
+                "CLIP_400.webm",
+                "LIVE_100.HEIC",
+            ]
+        );
+        assert!(find_photo_sidecars(&src, "CLIP_200.mp4").is_empty());
+        assert!(find_photo_sidecars(&src, "CLIP_200.mov").is_empty());
+        assert_eq!(format_photo_badge_tags("CLIP_400.webm", &[]), " [VIDEO]");
+    }
+
+    #[test]
+    fn cross_device_staging_move_and_collision_cleanup() {
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let src = src_dir.join("clip.mp4");
+        let dst = dst_dir.join("clip.mp4");
+        fs::write(&src, b"video-bytes-12345").unwrap();
+        fs::write(&dst, b"existing-target").unwrap();
+
+        assert!(move_via_staging(&src, &dst).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"video-bytes-12345");
+        assert_eq!(fs::read(&dst).unwrap(), b"existing-target");
+
+        fs::remove_file(&dst).unwrap();
+        move_via_staging(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"video-bytes-12345");
+
+        let leftovers: Vec<_> = fs::read_dir(&dst_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".ps_tmp_"))
+            .collect();
+        assert!(leftovers.is_empty(), "Expected no .ps_tmp_* leftovers");
+        assert!(move_via_staging(&src_dir.join("missing.jpg"), &dst_dir.join("x.jpg")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn readonly_source_staging_rollback_cleans_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let src = src_dir.join("locked.jpg");
+        let dst = dst_dir.join("locked.jpg");
+        fs::write(&src, b"precious-photo").unwrap();
+
+        // Mark source read-only so the staged destination inherits read-only,
+        // and open with FILE_SHARE_READ only (share_mode = 1, omitting FILE_SHARE_DELETE)
+        // so fs::copy can read it while fs::remove_file fails with sharing violation.
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&src, perms).unwrap();
+        let held_handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&src)
+            .unwrap();
+
+        let err = move_via_staging(&src, &dst).unwrap_err();
+        assert!(err.contains("정리"), "unexpected error: {}", err);
+        assert!(src.exists());
+        assert_eq!(fs::read(&src).unwrap(), b"precious-photo");
+        assert!(
+            fs::symlink_metadata(&dst).is_err(),
+            "destination must be rolled back cleanly even when readonly"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dst_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".ps_tmp_"))
+            .collect();
+        assert!(leftovers.is_empty(), "Expected no .ps_tmp_* leftovers");
+
+        drop(held_handle);
+        clear_readonly_if_needed(&src);
+        move_via_staging(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"precious-photo");
+    }
+
+    #[test]
+    fn same_name_directory_and_symlink_collision_safety() {
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        // Directory at destination must fail cleanly without nesting src into dst/p1.jpg/p1.jpg
+        let src_file = src_dir.join("p1.jpg");
+        let dst_conflict_dir = dst_dir.join("p1.jpg");
+        fs::write(&src_file, b"photo").unwrap();
+        fs::create_dir_all(&dst_conflict_dir).unwrap();
+        assert!(move_without_overwrite(&src_file, &dst_conflict_dir).is_err());
+        assert!(src_file.exists());
+        assert!(!dst_conflict_dir.join("p1.jpg").exists());
+
+        // Moving a directory as source must be rejected
+        let src_folder = src_dir.join("sub");
+        fs::create_dir_all(&src_folder).unwrap();
+        assert!(move_without_overwrite(&src_folder, &dst_dir.join("sub")).is_err());
+
+        // Symlink collision test when host permits creating symlinks (e.g., Developer Mode / Unix)
+        #[cfg(windows)]
+        let sym_res = std::os::windows::fs::symlink_file(
+            src_dir.join("nonexistent_target.jpg"),
+            dst_dir.join("dangling.jpg"),
+        );
+        #[cfg(unix)]
+        let sym_res = std::os::unix::fs::symlink(
+            src_dir.join("nonexistent_target.jpg"),
+            dst_dir.join("dangling.jpg"),
+        );
+
+        if sym_res.is_ok() {
+            let real_src = src_dir.join("dangling.jpg");
+            fs::write(&real_src, b"real").unwrap();
+            assert!(move_without_overwrite(&real_src, &dst_dir.join("dangling.jpg")).is_err());
+            assert!(real_src.exists());
+        }
     }
 }

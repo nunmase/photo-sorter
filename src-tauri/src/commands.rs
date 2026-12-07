@@ -1,15 +1,15 @@
-use crate::cli::{clean_path_string, resolve_startup_source, StartupSource};
+use crate::cli::{absolute_clean_path, clean_path_string, resolve_startup_source, StartupSource};
 use crate::fs_ops::{
     apply_preset_subfolders, count_photos_in_folder, find_photo_sidecars, format_photo_badge_tags,
-    is_same_path, list_photo_files, move_bundle_without_overwrite, parse_preset_folder_names,
-    sort_photo_files,
+    is_same_path, is_video_extension, list_photo_files, move_bundle_without_overwrite,
+    parse_preset_folder_names, sort_photo_files, video_mime_for_filename,
 };
 use crate::image_ops::{get_taken_date_timestamp, PhotoCacheState, PhotoMetaResponse};
 use crate::settings::{
     get_settings_path, load_settings_raw, sanitize_settings, save_settings_atomic, AppSettings,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{ipc::Response, State};
@@ -52,6 +52,16 @@ pub struct AppBackendState {
     pub photo_cache: Arc<PhotoCacheState>,
     pub file_op_lock: tokio::sync::Mutex<()>,
     pub move_history: Mutex<Vec<MoveRecord>>,
+    pub allowed_video_dirs: Mutex<HashSet<String>>,
+}
+
+fn normalize_dir_key(dir: &Path) -> String {
+    let cleaned = clean_path_string(&absolute_clean_path(dir));
+    if cfg!(windows) {
+        cleaned.to_ascii_lowercase()
+    } else {
+        cleaned
+    }
 }
 
 impl AppBackendState {
@@ -61,7 +71,40 @@ impl AppBackendState {
             photo_cache: Arc::new(PhotoCacheState::new(12)),
             file_op_lock: tokio::sync::Mutex::new(()),
             move_history: Mutex::new(Vec::new()),
+            allowed_video_dirs: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn allow_video_dir(&self, dir: &Path) {
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            return;
+        }
+        let key = normalize_dir_key(dir);
+        if let Ok(mut guard) = self.allowed_video_dirs.lock() {
+            guard.insert(key);
+        }
+    }
+
+    pub fn allow_settings_dirs(&self, settings: &AppSettings) {
+        if !settings.source_folder.is_empty() {
+            self.allow_video_dir(Path::new(&settings.source_folder));
+        }
+        for folder in settings.destination_folders.values() {
+            if !folder.is_empty() {
+                self.allow_video_dir(Path::new(folder));
+            }
+        }
+    }
+
+    pub fn is_video_path_allowed(&self, file_path: &Path) -> bool {
+        let Some(parent) = file_path.parent() else {
+            return false;
+        };
+        let key = normalize_dir_key(parent);
+        self.allowed_video_dirs
+            .lock()
+            .map(|guard| guard.contains(&key))
+            .unwrap_or(false)
     }
 }
 
@@ -109,6 +152,8 @@ pub async fn init_app(state: State<'_, AppBackendState>) -> Result<InitAppPayloa
         initial_filename = None;
     }
 
+    state.allow_settings_dirs(&settings);
+
     let source_clone = settings.source_folder.clone();
     let sort_clone = settings.selected_sort_option.clone();
     let (photos, initial_index) = if !source_clone.is_empty() && Path::new(&source_clone).is_dir() {
@@ -146,6 +191,7 @@ pub async fn scan_folder(
     state: State<'_, AppBackendState>,
 ) -> Result<ScanFolderPayload, String> {
     state.photo_cache.invalidate_preloads();
+    state.allow_video_dir(Path::new(&folder));
     let (photos, initial_index) = tokio::task::spawn_blocking(move || {
         scan_sorted_photos(&folder, &sort_option, preserve_filename.as_deref())
     })
@@ -166,14 +212,34 @@ pub async fn get_photo_meta(
     let cache = Arc::clone(&state.photo_cache);
     tokio::task::spawn_blocking(move || {
         let p = Path::new(&path);
-        let rendered = cache.get_or_load(p)?;
         let filename = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if is_video_extension(filename) {
+            if !p.is_file() {
+                return Err(format!("동영상 파일을 찾을 수 없습니다.\n{}", p.display()));
+            }
+            let sidecars = p
+                .parent()
+                .map(|parent| find_photo_sidecars(parent, filename))
+                .unwrap_or_default();
+            let badge_tags = format_photo_badge_tags(filename, &sidecars);
+            return Ok(PhotoMetaResponse {
+                media_kind: "video".to_string(),
+                width: 0,
+                height: 0,
+                mime: video_mime_for_filename(filename).to_string(),
+                badge_tags,
+                sidecars,
+            });
+        }
+
+        let rendered = cache.get_or_load(p)?;
         let sidecars = p
             .parent()
             .map(|parent| find_photo_sidecars(parent, filename))
             .unwrap_or_default();
         let badge_tags = format_photo_badge_tags(filename, &sidecars);
         Ok(PhotoMetaResponse {
+            media_kind: "image".to_string(),
             width: rendered.width,
             height: rendered.height,
             mime: rendered.mime.clone(),
@@ -217,6 +283,8 @@ pub async fn move_photo(
     let _guard = state.file_op_lock.lock().await;
     let src_dir = PathBuf::from(&source_folder);
     let dst_dir = PathBuf::from(&dest_folder);
+    state.allow_video_dir(&src_dir);
+    state.allow_video_dir(&dst_dir);
     let src_path = src_dir.join(&filename);
     let dst_path = dst_dir.join(&filename);
 
@@ -274,6 +342,10 @@ pub async fn undo_move(state: State<'_, AppBackendState>) -> Result<MoveRecord, 
             parent_dir.display()
         ));
     }
+    state.allow_video_dir(parent_dir);
+    if let Some(dst_parent) = dst_restore.parent() {
+        state.allow_video_dir(dst_parent);
+    }
 
     let mut reverse_pairs = vec![(dst_restore, src_restore)];
     let mut restored_sidecars = Vec::new();
@@ -322,9 +394,13 @@ pub fn validate_preset_text(raw_text: String) -> Result<Vec<String>, String> {
 pub fn apply_preset(
     source_folder: String,
     folder_names: Vec<String>,
+    state: State<'_, AppBackendState>,
 ) -> Result<PresetApplyResult, String> {
     let (slots, created_count, reused_count) =
         apply_preset_subfolders(Path::new(&source_folder), &folder_names)?;
+    for folder in slots.values() {
+        state.allow_video_dir(Path::new(folder));
+    }
     Ok(PresetApplyResult {
         slots,
         created_count,
@@ -333,7 +409,8 @@ pub fn apply_preset(
 }
 
 #[tauri::command]
-pub fn save_settings(payload: AppSettings) -> Result<(), String> {
+pub fn save_settings(payload: AppSettings, state: State<'_, AppBackendState>) -> Result<(), String> {
+    state.allow_settings_dirs(&payload);
     let settings_path = get_settings_path();
     save_settings_atomic(&settings_path, &payload)
 }
