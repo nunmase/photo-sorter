@@ -1,7 +1,10 @@
+import ctypes
 import errno
 import os
+import re
 import shutil
 import stat
+import tempfile
 from tempfile import TemporaryDirectory
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, Toplevel, ttk
@@ -9,6 +12,42 @@ from PIL import Image, ImageOps, ImageTk, ExifTags
 import json
 import sys
 import datetime
+
+
+_NATURAL_SORT_RE = re.compile(r'(\d+)')
+
+
+def natural_sort_key(text):
+    """Sort filenames naturally (numbers numerically, text case-insensitively)."""
+    return (
+        tuple(
+            (0, int(part), len(part)) if part.isdigit() else (1, part.casefold(), 0)
+            for part in _NATURAL_SORT_RE.split(text)
+            if part
+        ),
+        text,
+    )
+
+
+def _get_virtual_screen_bounds(widget):
+    """Return (vx, vy, vw, vh) covering the active virtual desktop."""
+    if sys.platform.startswith('win'):
+        try:
+            user32 = ctypes.windll.user32
+            vx = int(user32.GetSystemMetrics(76))
+            vy = int(user32.GetSystemMetrics(77))
+            vw = int(user32.GetSystemMetrics(78))
+            vh = int(user32.GetSystemMetrics(79))
+            if vw > 0 and vh > 0:
+                return (vx, vy, vw, vh)
+        except Exception:
+            pass
+    try:
+        sw = max(640, int(widget.winfo_screenwidth()))
+        sh = max(480, int(widget.winfo_screenheight()))
+        return (0, 0, sw, sh)
+    except Exception:
+        return (0, 0, 1280, 720)
 
 
 def move_without_overwrite(source_path, destination_path):
@@ -59,6 +98,7 @@ class _HoverTooltip:
         self._after_id = None
         self._tip_window = None
         self._active_widget = None
+        self._alive = bool(self.widgets)
         self._timer_root = self.widgets[0]._root() if self.widgets else None
 
         for widget in self.widgets:
@@ -95,9 +135,14 @@ class _HoverTooltip:
             self._tip_window = None
 
     def _on_widget_destroy(self, event):
+        if event.widget in self.widgets:
+            self.widgets.remove(event.widget)
         if event.widget is self._active_widget:
             self._hide()
             self._active_widget = None
+        if not self.widgets:
+            self._hide()
+            self._alive = False
 
     def _show(self):
         self._after_id = None
@@ -148,8 +193,9 @@ class _HoverTooltip:
 
 
 class PhotoSorterApp:
-    SUPPORTED_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff', '.webp')
+    SUPPORTED_EXTENSIONS = ('.jpg', '.jpeg', '.jfif', '.png', '.gif', '.bmp', '.tif', '.tiff', '.webp')
     MAX_PRESETS = 9
+    _GEOMETRY_RE = re.compile(r'^(\d+)x(\d+)([+-]\d+)([+-]\d+)$')
     INVALID_FOLDER_CHARS = frozenset('<>:"/\\|?*')
     WINDOWS_RESERVED_NAMES = frozenset({
         'CON', 'PRN', 'AUX', 'NUL',
@@ -235,12 +281,14 @@ class PhotoSorterApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("사진 분류 프로그램 1.53")
+        self.root.title("사진 분류 프로그램 1.54")
         screen_w = max(640, self.root.winfo_screenwidth())
         screen_h = max(480, self.root.winfo_screenheight())
         init_w = min(1080, max(640, screen_w - 80))
         init_h = min(720, max(480, screen_h - 100))
         self._initial_width = init_w
+        self._saved_window_geometry = None
+        self._saved_window_state = 'normal'
         self.root.geometry(f"{init_w}x{init_h}")  # 창 크기 조정
         self.root.minsize(520, 400)
         self.root.configure(bg=self.THEME['bg_chrome'])
@@ -327,44 +375,137 @@ class PhotoSorterApp:
         self.root.after_idle(self._refresh_responsive_layout)
 
     def get_settings_path(self):
-        # 실행 파일의 경로를 안전하게 가져오기 위해 수정
-        if getattr(sys, 'frozen', False):
-            # PyInstaller로 빌드된 실행 파일인 경우
-            application_path = os.path.dirname(sys.executable)
-        else:
-            # 일반 스크립트 실행인 경우
-            application_path = os.path.dirname(__file__)
-
         if sys.platform.startswith('win'):
-            # Windows인 경우
-            appdata = os.getenv('APPDATA')
+            appdata = os.getenv('APPDATA') or os.path.expanduser('~')
             settings_dir = os.path.join(appdata, 'PhotoSorter')
         elif sys.platform == 'darwin':
-            # macOS인 경우
             home_dir = os.path.expanduser('~')
             settings_dir = os.path.join(home_dir, 'Library', 'Application Support', 'PhotoSorter')
         else:
-            # Linux 등 다른 OS인 경우
             home_dir = os.path.expanduser('~')
             settings_dir = os.path.join(home_dir, '.config', 'PhotoSorter')
 
-        # 디렉토리가 없으면 생성
-        if not os.path.exists(settings_dir):
-            os.makedirs(settings_dir)
+        os.makedirs(settings_dir, exist_ok=True)
+        return os.path.join(settings_dir, 'settings.json')
 
-        settings_path = os.path.join(settings_dir, 'settings.json')
-        return settings_path
+    @staticmethod
+    def _is_same_path(path_a, path_b):
+        if not path_a or not path_b:
+            return False
+        try:
+            norm_a = os.path.normcase(os.path.realpath(path_a))
+        except OSError:
+            norm_a = os.path.normcase(os.path.abspath(path_a))
+        try:
+            norm_b = os.path.normcase(os.path.realpath(path_b))
+        except OSError:
+            norm_b = os.path.normcase(os.path.abspath(path_b))
+        return norm_a == norm_b
+
+    def _is_rect_on_virtual_screen(self, x, y, w, h):
+        vx, vy, vw, vh = _get_virtual_screen_bounds(self.root)
+        overlap_w = min(x + w, vx + vw) - max(x, vx)
+        overlap_h = min(y + h, vy + vh) - max(y, vy)
+        return overlap_w >= 60 and overlap_h >= 30
+
+    def _capture_window_geometry(self):
+        try:
+            if not self.root.winfo_exists():
+                return
+            state = self.root.state()
+            if state in ('withdrawn', 'iconic'):
+                return
+            if state == 'zoomed':
+                self._saved_window_state = 'zoomed'
+                return
+            geom = self.root.geometry()
+        except tk.TclError:
+            return
+        match = self._GEOMETRY_RE.match(geom or '')
+        if not match:
+            return
+        w, h, x, y = (int(part) for part in match.groups())
+        if w >= 520 and h >= 400 and self._is_rect_on_virtual_screen(x, y, w, h):
+            self._saved_window_geometry = f"{w}x{h}{x:+d}{y:+d}"
+            self._saved_window_state = 'normal'
+
+    def _compute_restored_window_geometry(self, geom_str):
+        if not isinstance(geom_str, str):
+            return None
+        match = self._GEOMETRY_RE.match(geom_str.strip())
+        if not match:
+            return None
+        w, h, x, y = (int(part) for part in match.groups())
+        vx, vy, vw, vh = _get_virtual_screen_bounds(self.root)
+        max_w = max(520, vw - 40)
+        max_h = max(400, vh - 60)
+        w = max(520, min(w, max_w))
+        h = max(400, min(h, max_h))
+        x = max(vx, min(x, vx + vw - w))
+        y = max(vy, min(y, vy + vh - h))
+        return (w, h, x, y)
+
+    def _apply_saved_window_geometry(self, geom_str, state_str):
+        restored = self._compute_restored_window_geometry(geom_str)
+        if restored is not None:
+            w, h, x, y = restored
+            self._initial_width = w
+            self._saved_window_geometry = f"{w}x{h}{x:+d}{y:+d}"
+            try:
+                self.root.geometry(self._saved_window_geometry)
+            except tk.TclError:
+                pass
+        if state_str == 'zoomed':
+            self._saved_window_state = 'zoomed'
+            try:
+                if self.root.state() != 'withdrawn':
+                    self.root.state('zoomed')
+            except tk.TclError:
+                pass
+        else:
+            self._saved_window_state = 'normal'
 
     def save_settings(self):
+        self._capture_window_geometry()
         settings = {
             'source_folder': self.source_folder,
             'destination_folders': self.destination_folders,
             'folder_presets': self.folder_presets,
             'shortcuts': self.shortcuts,
-            'selected_sort_option': self.selected_sort_option.get()
+            'selected_sort_option': self.selected_sort_option.get(),
         }
-        with open(self.get_settings_path(), 'w', encoding='utf-8') as f:
-            json.dump(settings, f, ensure_ascii=False, indent=4)
+        if self._saved_window_geometry is not None or self._saved_window_state == 'zoomed':
+            settings['window_geometry'] = self._saved_window_geometry
+            settings['window_state'] = self._saved_window_state
+
+        settings_path = self.get_settings_path()
+        settings_dir = os.path.dirname(settings_path)
+        tmp_path = None
+        try:
+            os.makedirs(settings_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                'w',
+                encoding='utf-8',
+                dir=settings_dir,
+                prefix='.settings_',
+                suffix='.tmp',
+                delete=False,
+            ) as tmp:
+                tmp_path = tmp.name
+                json.dump(settings, tmp, ensure_ascii=False, indent=4)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, settings_path)
+            return True
+        except OSError:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            if hasattr(self, 'feedback_label'):
+                self._set_feedback("설정을 저장하지 못했습니다", 'err')
+            return False
 
     def _validate_folder_name(self, raw_name):
         if not isinstance(raw_name, str):
@@ -439,50 +580,83 @@ class PhotoSorterApp:
 
     def load_settings(self):
         settings_path = self.get_settings_path()
-        if os.path.exists(settings_path):
+        if not os.path.exists(settings_path):
+            return
+
+        try:
             with open(settings_path, 'r', encoding='utf-8') as f:
                 settings = json.load(f)
-                self.source_folder = settings.get('source_folder', '')
-                # 원본 폴더 존재 여부 확인
-                if not os.path.exists(self.source_folder):
-                    self.source_folder = ''
+            if not isinstance(settings, dict):
+                raise ValueError("Settings root must be a JSON object")
+        except (OSError, ValueError, TypeError):
+            stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+            backup_path = f"{settings_path}.corrupt.{stamp}.bak"
+            try:
+                shutil.copy2(settings_path, backup_path)
+            except OSError:
+                try:
+                    os.replace(settings_path, backup_path)
+                except OSError:
+                    pass
+            self._clear_bound_shortcuts()
+            self.source_folder = ''
+            self.destination_folders = {}
+            self.folder_presets = []
+            self.shortcuts = self._default_shortcuts()
+            self.selected_sort_option.set(self.sort_options[0])
+            self.update_labels()
+            self._set_feedback("설정 파일이 손상되어 백업 후 기본값으로 복구했습니다", 'err')
+            return
 
-                # 분류 폴더 로드 시 키를 정수로 변환
-                self.destination_folders = {int(k): v for k, v in settings.get('destination_folders', {}).items()}
-                # 분류 폴더 존재 여부 확인
-                self.destination_folders = {k: v for k, v in self.destination_folders.items() if os.path.exists(v)}
-                self.folder_presets = self._sanitize_folder_presets(settings.get('folder_presets'))
+        raw_source = settings.get('source_folder', '')
+        self.source_folder = raw_source if (isinstance(raw_source, str) and os.path.isdir(raw_source)) else ''
 
-                self._clear_bound_shortcuts()
-                merged_shortcuts = self._default_shortcuts()
-                raw_shortcuts = settings.get('shortcuts')
-                if isinstance(raw_shortcuts, dict):
-                    key_owner = {}
-                    for func_name, key_sym in raw_shortcuts.items():
-                        if func_name not in self.function_map:
-                            continue
-                        if not isinstance(key_sym, str):
-                            continue
-                        key_sym = key_sym.strip()
-                        if not key_sym or key_sym == '??' or self._is_reserved_classification_key(key_sym):
-                            continue
-                        try:
-                            self._bind_shortcut(func_name, key_sym)
-                        except tk.TclError:
-                            continue
-                        if key_sym in key_owner:
-                            previous_owner = key_owner[key_sym]
-                            merged_shortcuts[previous_owner] = None
-                            self._bound_shortcuts.pop(previous_owner, None)
-                        key_owner[key_sym] = func_name
-                        merged_shortcuts[func_name] = key_sym
-                self.shortcuts = merged_shortcuts
-                selected_sort_option = settings.get('selected_sort_option', self.sort_options[0])
-                self.selected_sort_option.set(selected_sort_option)
-                # UI 업데이트
-                self.update_labels()
-                if self.source_folder:
-                    self.load_photos()
+        loaded_dests = {}
+        raw_dests = settings.get('destination_folders')
+        if isinstance(raw_dests, dict):
+            for k, v in raw_dests.items():
+                try:
+                    slot = int(k)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= slot <= 9 and isinstance(v, str) and os.path.isdir(v) and not self._is_same_path(v, self.source_folder):
+                    loaded_dests[slot] = v
+        self.destination_folders = loaded_dests
+        self.folder_presets = self._sanitize_folder_presets(settings.get('folder_presets'))
+
+        self._clear_bound_shortcuts()
+        merged_shortcuts = self._default_shortcuts()
+        raw_shortcuts = settings.get('shortcuts')
+        if isinstance(raw_shortcuts, dict):
+            key_owner = {}
+            for func_name, key_sym in raw_shortcuts.items():
+                if func_name not in self.function_map:
+                    continue
+                if not isinstance(key_sym, str):
+                    continue
+                key_sym = key_sym.strip()
+                if not key_sym or key_sym == '??' or self._is_reserved_classification_key(key_sym):
+                    continue
+                try:
+                    self._bind_shortcut(func_name, key_sym)
+                except tk.TclError:
+                    continue
+                if key_sym in key_owner:
+                    previous_owner = key_owner[key_sym]
+                    merged_shortcuts[previous_owner] = None
+                    self._bound_shortcuts.pop(previous_owner, None)
+                key_owner[key_sym] = func_name
+                merged_shortcuts[func_name] = key_sym
+        self.shortcuts = merged_shortcuts
+
+        raw_sort = settings.get('selected_sort_option', self.sort_options[0])
+        self.selected_sort_option.set(raw_sort if raw_sort in self.sort_options else self.sort_options[0])
+        self._apply_saved_window_geometry(settings.get('window_geometry'), settings.get('window_state'))
+
+        # UI 업데이트
+        self.update_labels()
+        if self.source_folder:
+            self.load_photos()
 
     def _default_shortcuts(self):
         return {func_name: None for func_name in self.function_map}
@@ -741,21 +915,44 @@ class PhotoSorterApp:
         return max(200, getattr(self, '_initial_width', 1080) - fallback_pad)
 
     def _add_tooltip(self, widgets, text_provider, font_key='ui'):
+        self._tooltips = [t for t in self._tooltips if getattr(t, '_alive', False)]
         tip = _HoverTooltip(widgets, text_provider, self.THEME, self.FONTS.get(font_key, self.FONTS['ui']))
         self._tooltips.append(tip)
         return tip
 
-    def _fit_popup_geometry(self, popup, min_w, min_h, pref_w=None, pref_h=None):
+    def _fit_popup_geometry(self, popup, min_w, min_h, pref_w=None, pref_h=None, owner=None):
         popup.update_idletasks()
-        screen_w = max(640, popup.winfo_screenwidth())
-        screen_h = max(480, popup.winfo_screenheight())
+        vx, vy, vw, vh = _get_virtual_screen_bounds(popup)
         req_w = max(min_w, pref_w if pref_w is not None else popup.winfo_reqwidth())
         req_h = max(min_h, pref_h if pref_h is not None else (popup.winfo_reqheight() + 10))
-        max_w = max(min_w, screen_w - 80)
-        max_h = max(min_h, screen_h - 100)
+        max_w = max(min_w, vw - 80)
+        max_h = max(min_h, vh - 100)
         target_w = min(req_w, max_w)
         target_h = min(req_h, max_h)
-        popup.geometry(f"{target_w}x{target_h}")
+
+        parent_win = owner if (owner is not None and owner.winfo_exists()) else (
+            popup.master if (popup.master is not None and popup.master.winfo_exists()) else self.root
+        )
+        centered = False
+        if parent_win is not None:
+            try:
+                if parent_win.state() != 'withdrawn' and parent_win.winfo_width() > 50:
+                    px = parent_win.winfo_rootx()
+                    py = parent_win.winfo_rooty()
+                    pw = parent_win.winfo_width()
+                    ph = parent_win.winfo_height()
+                    if self._is_rect_on_virtual_screen(px, py, pw, ph):
+                        x = px + (pw - target_w) // 2
+                        y = py + (ph - target_h) // 2
+                        x = max(vx + 8, min(x, vx + vw - target_w - 8))
+                        y = max(vy + 8, min(y, vy + vh - target_h - 40))
+                        popup.geometry(f"{target_w}x{target_h}{x:+d}{y:+d}")
+                        centered = True
+            except tk.TclError:
+                centered = False
+
+        if not centered:
+            popup.geometry(f"{target_w}x{target_h}")
         popup.minsize(min(min_w, target_w), min(min_h, target_h))
 
     @staticmethod
@@ -1107,6 +1304,7 @@ class PhotoSorterApp:
         self._layout_job = None
         if not self.root.winfo_exists():
             return
+        self._capture_window_geometry()
         self._relayout_toolbar()
         self.update_destination_bar()
         self._update_photo_meta()
@@ -1242,8 +1440,15 @@ class PhotoSorterApp:
         return filedialog.askdirectory(**options)
 
     def select_destination_folder_slot(self, folder_number):
-        folder = self._ask_destination_directory(f"분류 폴더 {folder_number} 선택")
+        folder = self._ask_destination_directory(f"분류 폴더 {folder_number} 선택", parent=self.root)
         if folder:
+            if self._is_same_path(folder, self.source_folder):
+                messagebox.showwarning(
+                    "분류 폴더 지정 불가",
+                    "원본 폴더와 같은 폴더는 분류 폴더로 지정할 수 없습니다.",
+                    parent=self.root,
+                )
+                return
             self.destination_folders[folder_number] = folder
             self.update_labels()
             self.save_settings()
@@ -1256,6 +1461,7 @@ class PhotoSorterApp:
         self.root.focus_set()
         if self.source_folder:
             self.load_photos()
+        self.save_settings()
 
     def update_labels(self):
         self._refresh_info_label()
@@ -1305,24 +1511,16 @@ class PhotoSorterApp:
         return None
 
     def _clear_destination_overlaps_with_source(self, source_path):
-        try:
-            norm_source = os.path.normcase(os.path.realpath(source_path))
-        except OSError:
-            norm_source = os.path.normcase(os.path.abspath(source_path))
         cleared = []
         for slot_num in list(self.destination_folders):
             dest_path = self.destination_folders[slot_num]
-            try:
-                norm_dest = os.path.normcase(os.path.realpath(dest_path))
-            except OSError:
-                norm_dest = os.path.normcase(os.path.abspath(dest_path))
-            if norm_dest == norm_source:
+            if self._is_same_path(dest_path, source_path):
                 del self.destination_folders[slot_num]
                 cleared.append(slot_num)
         return sorted(cleared)
 
     def select_source_folder(self):
-        options = {'title': "원본 폴더 선택"}
+        options = {'title': "원본 폴더 선택", 'parent': self.root}
         initialdir = self._get_source_initialdir()
         if initialdir:
             options['initialdir'] = initialdir
@@ -1353,10 +1551,30 @@ class PhotoSorterApp:
         except OSError:
             return 0
 
-    def load_photos(self, notify_empty=True):
+    @staticmethod
+    def _safe_getmtime(file_path):
+        try:
+            return os.path.getmtime(file_path)
+        except OSError:
+            return 0.0
+
+    def load_photos(self, notify_empty=True, preserve_filename=None):
         # 원본 폴더에서 이미지 파일 리스트 로드
+        try:
+            entries = os.listdir(self.source_folder)
+        except OSError as error:
+            self.photo_list = []
+            self.current_photo_index = 0
+            if self.is_sorting_mode:
+                self.is_sorting_mode = False
+                self.update_sort_button()
+            self.display_photo()
+            self._set_feedback("원본 폴더를 읽지 못했습니다", 'err')
+            messagebox.showerror("폴더 읽기 오류", str(error), parent=self.root)
+            return
+
         photo_files = [
-            f for f in os.listdir(self.source_folder)
+            f for f in entries
             if os.path.isfile(os.path.join(self.source_folder, f))
             and not f.startswith('.')
             and f.lower().endswith(self.SUPPORTED_EXTENSIONS)
@@ -1366,52 +1584,100 @@ class PhotoSorterApp:
         sort_option = self.selected_sort_option.get()
 
         if sort_option == '파일 이름 오름차순':
-            self.photo_list = sorted(photo_files)
+            self.photo_list = sorted(photo_files, key=natural_sort_key)
         elif sort_option == '파일 이름 내림차순':
-            self.photo_list = sorted(photo_files, reverse=True)
+            self.photo_list = sorted(photo_files, key=natural_sort_key, reverse=True)
         elif sort_option == '수정 날짜 오름차순':
-            self.photo_list = sorted(photo_files, key=lambda x: os.path.getmtime(os.path.join(self.source_folder, x)))
+            self.photo_list = sorted(
+                photo_files,
+                key=lambda x: (self._safe_getmtime(os.path.join(self.source_folder, x)), natural_sort_key(x)),
+            )
         elif sort_option == '수정 날짜 내림차순':
-            self.photo_list = sorted(photo_files, key=lambda x: os.path.getmtime(os.path.join(self.source_folder, x)), reverse=True)
-        elif sort_option == '촬영 날짜 오름차순':
-            self.photo_list = sorted(photo_files, key=lambda x: self.get_taken_date_safe(os.path.join(self.source_folder, x)) or datetime.datetime.min)
-        elif sort_option == '촬영 날짜 내림차순':
-            self.photo_list = sorted(photo_files, key=lambda x: self.get_taken_date_safe(os.path.join(self.source_folder, x)) or datetime.datetime.min, reverse=True)
+            self.photo_list = sorted(
+                photo_files,
+                key=lambda x: (self._safe_getmtime(os.path.join(self.source_folder, x)), natural_sort_key(x)),
+                reverse=True,
+            )
+        elif sort_option in ('촬영 날짜 오름차순', '촬영 날짜 내림차순'):
+            reverse_sort = (sort_option == '촬영 날짜 내림차순')
+            try:
+                self.root.config(cursor='watch')
+                self.root.update_idletasks()
+            except tk.TclError:
+                pass
+            try:
+                self.photo_list = sorted(
+                    photo_files,
+                    key=lambda x: (
+                        self.get_taken_date_safe(os.path.join(self.source_folder, x)) or datetime.datetime.min,
+                        natural_sort_key(x),
+                    ),
+                    reverse=reverse_sort,
+                )
+            finally:
+                try:
+                    self.root.config(cursor='')
+                except tk.TclError:
+                    pass
         else:
-            self.photo_list = photo_files  # 기본값
+            self.photo_list = sorted(photo_files, key=natural_sort_key)
 
-        self.current_photo_index = 0
+        if preserve_filename and preserve_filename in self.photo_list:
+            self.current_photo_index = self.photo_list.index(preserve_filename)
+        else:
+            self.current_photo_index = 0
         if self.photo_list:
-            print(f"{len(self.photo_list)}개의 이미지 파일을 찾았습니다.")
             self.display_photo()
             self._set_feedback(f"{len(self.photo_list)}장의 사진을 불러왔습니다", 'info')
         else:
             self.display_photo()
             self._set_feedback("선택한 원본 폴더에 사진이 없습니다", 'secondary')
             if notify_empty:
-                messagebox.showinfo("사진이 없습니다", "선택한 원본 폴더에 사진이 없습니다.")
+                messagebox.showinfo("사진이 없습니다", "선택한 원본 폴더에 사진이 없습니다.", parent=self.root)
 
     def get_taken_date_safe(self, photo_path):
         date_str = get_taken_date(photo_path)
-        if date_str:
-            try:
-                # 날짜 문자열을 datetime 객체로 변환
-                return datetime.datetime.strptime(date_str, '%Y:%m:%d %H:%M:%S')
-            except ValueError as e:
-                print(f"날짜 형식 변환 오류 ({photo_path}): {e}")
+        if not date_str:
+            return None
+        cleaned = str(date_str).replace('\x00', '').strip()
+        if not cleaned:
+            return None
+        candidates = (cleaned,) if len(cleaned) <= 19 else (cleaned, cleaned[:19])
+        formats = (
+            '%Y:%m:%d %H:%M:%S',
+            '%Y-%m-%d %H:%M:%S',
+            '%Y/%m/%d %H:%M:%S',
+            '%Y:%m:%d %H:%M',
+            '%Y-%m-%d %H:%M',
+        )
+        for text in candidates:
+            for fmt in formats:
+                try:
+                    return datetime.datetime.strptime(text, fmt)
+                except ValueError:
+                    continue
         return None
 
     def display_photo(self):
-        if self.photo_list and 0 <= self.current_photo_index < len(self.photo_list):
+        while self.photo_list and 0 <= self.current_photo_index < len(self.photo_list):
             photo_path = os.path.join(self.source_folder, self.photo_list[self.current_photo_index])
             try:
-                with Image.open(photo_path) as verify_img:
-                    verify_img.verify()  # 이미지 파일 유효성 검증
-
                 with Image.open(photo_path) as raw_img:
                     img = ImageOps.exif_transpose(raw_img)
+                    converted = None
                     try:
+                        if img.width <= 0 or img.height <= 0:
+                            raise ValueError("Invalid image dimensions")
                         oriented_size = (img.width, img.height)
+                        render_img = img
+                        if img.mode not in ('RGB', 'RGBA', 'L'):
+                            has_alpha = 'A' in img.mode or (
+                                img.mode == 'P' and 'transparency' in img.info
+                            )
+                            target_mode = 'RGBA' if has_alpha else 'RGB'
+                            converted = img.convert(target_mode)
+                            render_img = converted
+
                         # 창 크기에 따라 이미지 크기 조정
                         self.root.update_idletasks()  # 최신 윈도우 크기 정보를 가져오기 위해 업데이트
 
@@ -1425,7 +1691,7 @@ class PhotoSorterApp:
                             frame_height = 600
 
                         # 이미지의 가로세로 비율 계산
-                        img_ratio = img.width / img.height
+                        img_ratio = render_img.width / render_img.height
                         frame_ratio = frame_width / frame_height
 
                         if img_ratio > frame_ratio:
@@ -1438,7 +1704,7 @@ class PhotoSorterApp:
                             new_width = frame_height * img_ratio
 
                         # 이미지 크기 조정
-                        resized = img.resize(
+                        resized = render_img.resize(
                             (max(1, int(new_width)), max(1, int(new_height))),
                             Image.LANCZOS,
                         )
@@ -1447,15 +1713,17 @@ class PhotoSorterApp:
                         finally:
                             resized.close()
                     finally:
+                        if converted is not None:
+                            converted.close()
                         if img is not raw_img:
                             img.close()
 
                 self.current_photo_dimensions = oriented_size
                 self.image_label.config(image=self.photo_image, text='')
                 self._update_photo_meta()
-            except Exception as e:
-                print(f"이미지 로드 오류 {photo_path}: {e}")
-                # 이미지 로드에 실패하면 다음 이미지로 넘어감
+                return
+            except Exception:
+                # 이미지 로드에 실패하면 다음 유효한 이미지로 반복 이동 (재귀 깊이 제한 방지)
                 self.current_photo_index += 1
                 if self.current_photo_index >= len(self.photo_list):
                     self.current_photo_dimensions = None
@@ -1464,15 +1732,13 @@ class PhotoSorterApp:
                     self.is_sorting_mode = False
                     self.update_sort_button()  # 버튼 UI 업데이트
                     self._update_photo_meta()
-                    messagebox.showerror("오류", "유효한 이미지 파일을 찾을 수 없습니다.")
+                    messagebox.showerror("오류", "유효한 이미지 파일을 찾을 수 없습니다.", parent=self.root)
                     return
-                else:
-                    self.display_photo()
-        else:
-            self.current_photo_dimensions = None
-            self.photo_image = None
-            self.image_label.config(image='')
-            self._update_photo_meta()
+
+        self.current_photo_dimensions = None
+        self.photo_image = None
+        self.image_label.config(image='')
+        self._update_photo_meta()
 
     def on_resize(self, event):
         if event.widget is not self.root:
@@ -1501,6 +1767,13 @@ class PhotoSorterApp:
                 parent=parent,
             )
             if folder:
+                if self._is_same_path(folder, self.source_folder):
+                    messagebox.showwarning(
+                        "분류 폴더 지정 불가",
+                        "원본 폴더와 같은 폴더는 분류 폴더로 지정할 수 없습니다.",
+                        parent=parent or self.root,
+                    )
+                    continue
                 self.destination_folders[i] = folder
                 selected_count += 1
                 next_dir = os.path.dirname(os.path.normpath(folder))
@@ -1858,7 +2131,7 @@ class PhotoSorterApp:
 
         update_focus_ring()
         popup.bind("<KeyPress>", on_key)
-        self._fit_popup_geometry(popup, min_w=440, min_h=175, pref_w=480)
+        self._fit_popup_geometry(popup, min_w=440, min_h=175, pref_w=480, owner=owner)
         popup.focus_set()
 
     def clear_specific_folder(self, folder_number, folder_label):
@@ -1919,6 +2192,16 @@ class PhotoSorterApp:
             parent=parent,
         )
         if folder:
+            if self._is_same_path(folder, self.source_folder):
+                messagebox.showwarning(
+                    "분류 폴더 지정 불가",
+                    "원본 폴더와 같은 폴더는 분류 폴더로 지정할 수 없습니다.",
+                    parent=parent or self.root,
+                )
+                if parent is not None and parent.winfo_exists():
+                    parent.lift()
+                    parent.focus_set()
+                return
             self.destination_folders[folder_number] = folder
             if self._dest_popup is not None and self._dest_popup.winfo_exists():
                 self._refresh_dest_popup_labels()
@@ -1969,6 +2252,22 @@ class PhotoSorterApp:
                 return chr(keycode - 48)
         return None
 
+    @staticmethod
+    def _event_state_bits(event):
+        state = getattr(event, 'state', 0)
+        return state if isinstance(state, int) else 0
+
+    @classmethod
+    def _has_ctrl_modifier(cls, event):
+        return bool(cls._event_state_bits(event) & 0x0004)
+
+    @classmethod
+    def _has_alt_modifier(cls, event):
+        bits = cls._event_state_bits(event)
+        if sys.platform.startswith('win'):
+            return bool(bits & 0x20000)  # Windows Tk에서는 0x0008이 NumLock이므로 Alt(0x20000)만 판별
+        return bool(bits & 0x0008)
+
     def _has_active_modal(self):
         for attr in (
             '_confirm_popup',
@@ -1976,6 +2275,8 @@ class PhotoSorterApp:
             '_preset_popup',
             '_resort_confirm_popup',
             '_resort_popup',
+            '_dest_popup',
+            '_shortcut_popup',
         ):
             win = getattr(self, attr, None)
             if win is not None:
@@ -2187,10 +2488,27 @@ class PhotoSorterApp:
 
         btn_row = tk.Frame(editor, bg=self.THEME['bg_chrome'])
         btn_row.grid(row=5, column=0, sticky='ew', padx=14, pady=(4, 12))
+        tk.Label(
+            btn_row,
+            text="Ctrl+Enter 저장 · Esc 취소",
+            bg=self.THEME['bg_chrome'],
+            fg=self.THEME['text_muted'],
+            font=self.FONTS['meta'],
+            anchor='w',
+        ).pack(side=tk.LEFT)
         self._make_button(btn_row, "취소", close_editor, padx=12, pady=5).pack(side=tk.RIGHT)
         self._make_button(btn_row, "저장", save_preset, variant='primary', padx=14, pady=5).pack(side=tk.RIGHT, padx=(0, 8))
 
-        self._fit_popup_geometry(editor, min_w=420, min_h=280, pref_w=450)
+        def on_ctrl_enter(_e=None):
+            save_preset()
+            return "break"
+
+        name_entry.bind('<Return>', lambda _e: (folders_text.focus_set(), 'break')[1])
+        for target_widget in (name_entry, folders_text, editor):
+            target_widget.bind('<Control-Return>', on_ctrl_enter)
+            target_widget.bind('<Control-KP_Enter>', on_ctrl_enter)
+
+        self._fit_popup_geometry(editor, min_w=420, min_h=280, pref_w=450, owner=owner)
         name_entry.focus_set()
 
     def open_presets_popup(self, parent=None, select_mode=False):
@@ -2416,7 +2734,7 @@ class PhotoSorterApp:
                 update_selection_highlight()
 
             add_button.config(state='disabled' if count >= self.MAX_PRESETS else 'normal')
-            self._fit_popup_geometry(popup, min_w=520, min_h=240, pref_w=580)
+            self._fit_popup_geometry(popup, min_w=520, min_h=240, pref_w=580, owner=owner)
 
         def on_key(event):
             key_sym = getattr(event, 'keysym', '')
@@ -2681,7 +2999,7 @@ class PhotoSorterApp:
             return
         target_folder = self.destination_folders.get(folder_number)
         if not target_folder or not os.path.isdir(target_folder):
-            messagebox.showwarning("폴더 없음", f"분류 폴더 [{folder_number}] 경로를 찾을 수 없습니다.")
+            messagebox.showwarning("폴더 없음", f"분류 폴더 [{folder_number}] 경로를 찾을 수 없습니다.", parent=self.root)
             return
 
         folder_name = os.path.basename(os.path.normpath(target_folder)) or target_folder
@@ -2894,7 +3212,7 @@ class PhotoSorterApp:
         prev_source = self._previous_workspace_state.get('source_folder', '')
         prev_dests = self._previous_workspace_state.get('destination_folders', {})
         if not prev_source or not os.path.isdir(prev_source):
-            messagebox.showwarning("복귀 불가", "직전 원본 폴더를 찾을 수 없습니다.")
+            messagebox.showwarning("복귀 불가", "직전 원본 폴더를 찾을 수 없습니다.", parent=self.root)
             return False
 
         self._previous_workspace_state = {
@@ -2917,12 +3235,43 @@ class PhotoSorterApp:
         self._set_feedback(f"직전 작업 폴더로 복귀됨: {folder_name}", 'info')
         return True
 
-    def toggle_sorting_mode(self):
+    def refresh_current_folder(self):
         if not self.source_folder:
-            messagebox.showwarning("원본 폴더 없음", "먼저 원본 폴더를 선택하세요.")
+            self._set_feedback("새로고침할 원본 폴더가 선택되지 않았습니다", 'info')
+            return
+        if not os.path.isdir(self.source_folder):
+            if self.is_sorting_mode:
+                self.is_sorting_mode = False
+                self.update_sort_button()
+            self.photo_list = []
+            self.current_photo_index = 0
+            self.display_photo()
+            self.update_labels()
+            self._set_feedback("원본 폴더를 찾을 수 없습니다", 'err')
+            messagebox.showerror("폴더 없음", f"원본 폴더를 찾을 수 없습니다.\n{self.source_folder}", parent=self.root)
+            return
+
+        current_name = None
+        if self.photo_list and 0 <= self.current_photo_index < len(self.photo_list):
+            current_name = self.photo_list[self.current_photo_index]
+
+        self.load_photos(notify_empty=False, preserve_filename=current_name)
+        self.update_labels()
+        self._set_feedback(f"폴더를 새로고침했습니다 ({len(self.photo_list)}장)", 'info')
+
+    def toggle_sorting_mode(self):
+        if not self.source_folder or not os.path.isdir(self.source_folder):
+            messagebox.showwarning("원본 폴더 없음", "먼저 원본 폴더를 선택하세요.", parent=self.root)
             return
         if not self.destination_folders:
-            messagebox.showwarning("분류 폴더 없음", "적어도 하나의 분류 폴더를 선택하세요.")
+            messagebox.showwarning("분류 폴더 없음", "적어도 하나의 분류 폴더를 선택하세요.", parent=self.root)
+            return
+        if not self.is_sorting_mode and not any(os.path.isdir(p) for p in self.destination_folders.values()):
+            messagebox.showwarning(
+                "분류 폴더 없음",
+                "연결된 분류 폴더를 찾을 수 없습니다. 분류 폴더를 다시 선택하세요.",
+                parent=self.root,
+            )
             return
 
         self.is_sorting_mode = not self.is_sorting_mode
@@ -2934,7 +3283,7 @@ class PhotoSorterApp:
                 self.display_photo()
                 self._set_feedback("분류 중 · 숫자 키(1~9) 또는 하단 폴더 카드로 이동하세요", 'info')
             else:
-                messagebox.showinfo("사진이 없습니다", "더 이상 분류할 사진이 없습니다.")
+                messagebox.showinfo("사진이 없습니다", "더 이상 분류할 사진이 없습니다.", parent=self.root)
                 self.is_sorting_mode = False
                 self.update_sort_button()  # 버튼 UI 업데이트
                 self._set_feedback("분류할 사진이 없습니다", 'secondary')
@@ -2969,17 +3318,46 @@ class PhotoSorterApp:
     def handle_keypress(self, event):
         if self._has_active_modal():
             return "break"
-        char = getattr(event, 'char', '')
-        if self.is_sorting_mode and char.isdecimal():
-            folder_number = int(char)
+
+        key_sym = getattr(event, 'keysym', '')
+        has_ctrl = self._has_ctrl_modifier(event)
+        has_alt = self._has_alt_modifier(event)
+
+        if has_ctrl and not has_alt:
+            fallback_key = self._resolve_ime_fallback_keysym(event)
+            if (
+                (isinstance(key_sym, str) and key_sym.lower() == 'z')
+                or getattr(event, 'keycode', None) == 90
+                or fallback_key == 'z'
+            ):
+                self.undo_move()
+                return "break"
+            return None
+
+        if has_alt:
+            return None
+
+        if key_sym == 'Escape' and self.is_sorting_mode:
+            self.is_sorting_mode = False
+            self.update_sort_button()
+            self._set_feedback("분류 대기 상태로 전환했습니다 (Esc)", 'secondary')
+            return "break"
+
+        if key_sym == 'F5' and 'F5' not in self.shortcuts.values():
+            self.refresh_current_folder()
+            return "break"
+
+        digit = self._resolve_digit_from_event(event)
+        if self.is_sorting_mode and digit in ('1', '2', '3', '4', '5', '6', '7', '8', '9'):
+            folder_number = int(digit)
             if folder_number in self.destination_folders:
                 self.move_photo(folder_number)
-                return
+                return "break"
 
         resolved_key = self._resolve_ime_fallback_keysym(event)
         if resolved_key:
-            for func_name, key_sym in self.shortcuts.items():
-                if key_sym == resolved_key:
+            for func_name, sc_key in self.shortcuts.items():
+                if sc_key == resolved_key:
                     self.execute_shortcut(event, func_name)
                     return "break"
 
@@ -2988,23 +3366,44 @@ class PhotoSorterApp:
             self.is_sorting_mode = False
             self.update_sort_button()
             self.display_photo()
-            messagebox.showinfo("사진이 없습니다", "더 이상 분류할 사진이 없습니다.")
+            messagebox.showinfo("사진이 없습니다", "더 이상 분류할 사진이 없습니다.", parent=self.root)
+            return
+
+        if not self.source_folder or not os.path.isdir(self.source_folder):
+            self.is_sorting_mode = False
+            self.update_sort_button()
+            self._set_feedback("원본 폴더를 찾을 수 없습니다", 'err')
+            messagebox.showerror("폴더 없음", f"원본 폴더를 찾을 수 없습니다.\n{self.source_folder}", parent=self.root)
+            return
+
+        dest_dir = self.destination_folders.get(folder_number)
+        if not dest_dir or not os.path.isdir(dest_dir):
+            self._set_feedback(f"분류 폴더 [{folder_number}]을(를) 찾을 수 없습니다", 'err')
+            messagebox.showerror(
+                "분류 폴더 없음",
+                f"분류 폴더 [{folder_number}] 경로를 찾을 수 없습니다.\n{dest_dir or ''}",
+                parent=self.root,
+            )
             return
 
         photo_to_move = self.photo_list[self.current_photo_index]
         source_path = os.path.join(self.source_folder, photo_to_move)
-        destination_path = os.path.join(self.destination_folders[folder_number], photo_to_move)
+        if not os.path.isfile(source_path):
+            self._set_feedback(f"원본 파일을 찾을 수 없습니다: {photo_to_move}", 'err')
+            messagebox.showerror("파일 없음", f"원본 사진 파일을 찾을 수 없습니다.\n{source_path}", parent=self.root)
+            return
+        destination_path = os.path.join(dest_dir, photo_to_move)
 
         try:
             move_without_overwrite(source_path, destination_path)
         except OSError as error:
             self._set_feedback(f"이동 실패: {photo_to_move}", 'err')
-            messagebox.showerror("이동 오류", str(error))
+            messagebox.showerror("이동 오류", str(error), parent=self.root)
             return
 
         self.move_history.append((source_path, destination_path, photo_to_move))
         del self.photo_list[self.current_photo_index]
-        dest_name = os.path.basename(os.path.normpath(self.destination_folders[folder_number])) or self.destination_folders[folder_number]
+        dest_name = os.path.basename(os.path.normpath(dest_dir)) or dest_dir
         finished = self.current_photo_index >= len(self.photo_list)
         if finished:
             self.is_sorting_mode = False
@@ -3013,36 +3412,65 @@ class PhotoSorterApp:
         self._update_shortcut_hints()
         self._set_feedback(f"이동됨: {photo_to_move} → [{folder_number}] {dest_name}", 'ok')
         if finished:
-            messagebox.showinfo("완료", "모든 사진이 분류되었습니다.")
+            messagebox.showinfo("완료", "모든 사진이 분류되었습니다.", parent=self.root)
 
     def undo_move(self):
         if not self.move_history:
             self._set_feedback("실행 취소할 이동 기록이 없습니다", 'info')
-            messagebox.showinfo("실행 취소 불가", "실행 취소할 작업이 없습니다.")
+            messagebox.showinfo("실행 취소 불가", "실행 취소할 작업이 없습니다.", parent=self.root)
             return
 
         source_path, destination_path, photo_name = self.move_history[-1]
+        if not os.path.lexists(destination_path):
+            self._set_feedback(f"복원할 파일이 없습니다: {photo_name}", 'err')
+            messagebox.showerror("실행 취소 오류", f"이동된 파일을 찾을 수 없습니다.\n{destination_path}", parent=self.root)
+            return
+        source_dir = os.path.dirname(source_path)
+        if not source_dir or not os.path.isdir(source_dir):
+            self._set_feedback("복원할 원본 폴더가 없습니다", 'err')
+            messagebox.showerror("실행 취소 오류", f"원본 폴더를 찾을 수 없습니다.\n{source_dir}", parent=self.root)
+            return
 
         try:
             move_without_overwrite(destination_path, source_path)
         except OSError as error:
             self._set_feedback(f"실행 취소 실패: {photo_name}", 'err')
-            messagebox.showerror("실행 취소 오류", str(error))
+            messagebox.showerror("실행 취소 오류", str(error), parent=self.root)
             return
 
         self.move_history.pop()
-        original_folder = os.path.normcase(os.path.realpath(os.path.dirname(source_path)))
-        current_folder = os.path.normcase(os.path.realpath(self.source_folder))
-        if original_folder == current_folder and photo_name not in self.photo_list:
-            self.photo_list.insert(self.current_photo_index, photo_name)
-            self.display_photo()
+        if self.source_folder:
+            original_folder = os.path.normcase(os.path.realpath(source_dir))
+            current_folder = os.path.normcase(os.path.realpath(self.source_folder))
+            if original_folder == current_folder and photo_name not in self.photo_list:
+                insert_idx = min(self.current_photo_index, len(self.photo_list))
+                self.current_photo_index = insert_idx
+                self.photo_list.insert(insert_idx, photo_name)
+                self.display_photo()
         self._update_shortcut_hints()
         self._set_feedback(f"실행 취소됨: {photo_name} 복원", 'info')
 
     def on_closing(self):
-        # 프로그램 종료 시 설정 저장
-        self.save_settings()
-        self.root.destroy()
+        # 대기 중인 타이머·툴팁을 정리한 뒤 설정을 저장하고 창 종료
+        for attr in ('resize_job', '_layout_job', '_dest_popup_resize_job'):
+            job_id = getattr(self, attr, None)
+            if job_id is not None:
+                try:
+                    self.root.after_cancel(job_id)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        for tip in getattr(self, '_tooltips', []):
+            try:
+                tip._hide()
+            except Exception:
+                pass
+        try:
+            self.save_settings()
+        except Exception:
+            pass
+        if self.root.winfo_exists():
+            self.root.destroy()
 
     # 단축키 설정 기능 수정
     def set_shortcuts(self):
@@ -3057,7 +3485,7 @@ class PhotoSorterApp:
         popup.transient(self.root)
         popup.grab_set()
         popup.focus_set()
-        popup.bind("<Escape>", lambda e: self._close_shortcuts_popup(popup))  # ESC 키로 창 닫기
+        popup.bind("<Escape>", lambda e: self._on_shortcuts_popup_escape(popup))  # 대기 중 Esc=입력 취소, 평소 Esc=창 닫기
         popup.protocol("WM_DELETE_WINDOW", lambda: self._close_shortcuts_popup(popup))
         popup.columnconfigure(1, weight=1)
 
@@ -3149,6 +3577,25 @@ class PhotoSorterApp:
         self._update_shortcut_hints()
         self._set_feedback("단축키 지정이 해제되었습니다", 'info')
 
+    def _cancel_key_capture(self, popup):
+        self.waiting_for_key = None
+        if popup is not None and popup.winfo_exists():
+            popup.unbind("<Key>")
+            for child in popup.winfo_children():
+                if isinstance(child, tk.Button):
+                    child.config(state='normal')
+        if self.prompt_label is not None and self.prompt_label.winfo_exists():
+            self.prompt_label.destroy()
+        self.prompt_label = None
+        self._set_feedback("단축키 입력을 취소했습니다", 'secondary')
+
+    def _on_shortcuts_popup_escape(self, popup):
+        if self.waiting_for_key:
+            self._cancel_key_capture(popup)
+        else:
+            self._close_shortcuts_popup(popup)
+        return "break"
+
     def wait_for_key(self, popup, func_name, key_label):
         self._shortcut_popup = popup
         self.waiting_for_key = (func_name, key_label)
@@ -3157,7 +3604,7 @@ class PhotoSorterApp:
             self.prompt_label.destroy()
         self.prompt_label = tk.Label(
             popup,
-            text="할당할 키를 눌러주세요...",
+            text="할당할 키를 눌러주세요... (Esc로 취소)",
             bg=self.THEME['bg_chrome'],
             fg=self.THEME['status_info'],
             font=self.FONTS['ui_bold'],
@@ -3180,16 +3627,26 @@ class PhotoSorterApp:
             key_sym = self._resolve_ime_fallback_keysym(event) or getattr(event, 'keysym', '')
             char = getattr(event, 'char', '')
 
+            # Esc 키는 입력 대기를 깔끔하게 취소하고 창은 닫지 않음
+            if key_sym == 'Escape':
+                self._cancel_key_capture(popup)
+                return "break"
+
             # 숫자 키(1-9)는 분류 기능 전용이므로 단축키로 사용할 수 없음
             if self._is_reserved_classification_key(key_sym, char):
-                messagebox.showwarning("단축키 설정 불가", "숫자 키(1-9)는 분류 기능 전용 키로 사용할 수 없습니다.")
+                messagebox.showwarning(
+                    "단축키 설정 불가",
+                    "숫자 키(1-9)는 분류 기능 전용 키로 사용할 수 없습니다.",
+                    parent=popup,
+                )
                 return "break"
 
             # 잠금·제어·시스템 키는 다른 프로그램과 동일하게 단축키로 사용할 수 없음
             if key_sym in self.NON_BINDABLE_SYSTEM_KEYSYMS:
                 messagebox.showwarning(
                     "단축키 설정 불가",
-                    "잠금·제어·시스템 키(Caps Lock, Tab, Enter, Esc 등)는 단축키로 사용할 수 없습니다.",
+                    "잠금·제어·시스템 키(Caps Lock, Tab, Enter 등)는 단축키로 사용할 수 없습니다.",
+                    parent=popup,
                 )
                 return "break"
 
@@ -3197,7 +3654,11 @@ class PhotoSorterApp:
             try:
                 self._bind_shortcut(func_name, key_sym)
             except tk.TclError:
-                messagebox.showwarning("단축키 설정 불가", "이 키는 단축키로 사용할 수 없습니다. 영문 입력 상태에서 다른 키를 눌러주세요.")
+                messagebox.showwarning(
+                    "단축키 설정 불가",
+                    "이 키는 단축키로 사용할 수 없습니다. 영문 입력 상태에서 다른 키를 눌러주세요.",
+                    parent=popup,
+                )
                 return "break"
 
             # 이전에 동일한 키가 다른 기능에 할당되어 있는지 확인
@@ -3237,26 +3698,34 @@ class PhotoSorterApp:
     def execute_shortcut(self, event, func_name):
         if self._has_active_modal():
             return "break"
+        if self._has_ctrl_modifier(event) or self._has_alt_modifier(event):
+            return
         func = self.function_map.get(func_name)
         if func:
             func()
 
+
 def get_taken_date(photo_path):
     try:
-        img = Image.open(photo_path)
-        exif_data = img._getexif()
-        if exif_data:
-            # EXIF 태그의 키와 이름 매핑 생성
-            exif = {
-                ExifTags.TAGS.get(k, k): v
-                for k, v in exif_data.items()
-            }
-            taken_date = exif.get('DateTimeOriginal')
-            if taken_date:
-                # 날짜 형식을 통일하기 위해 반환
-                return taken_date
-    except Exception as e:
-        print(f"EXIF 데이터 추출 오류 ({photo_path}): {e}")
+        with Image.open(photo_path) as img:
+            exif = img.getexif()
+            if not exif:
+                return None
+            exif_ifd = exif.get_ifd(ExifTags.IFD.Exif) if hasattr(ExifTags, 'IFD') else {}
+            taken_date = (
+                (exif_ifd.get(36867) if isinstance(exif_ifd, dict) else None)
+                or (exif_ifd.get(36868) if isinstance(exif_ifd, dict) else None)
+                or exif.get(36867)
+                or exif.get(36868)
+                or exif.get(306)
+            )
+            if isinstance(taken_date, bytes):
+                taken_date = taken_date.decode('utf-8', errors='ignore')
+            if isinstance(taken_date, str):
+                cleaned = taken_date.replace('\x00', '').strip()
+                return cleaned or None
+    except Exception:
+        return None
     return None
 
 if __name__ == "__main__":

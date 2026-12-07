@@ -487,10 +487,10 @@ class ShortcutRegressionTests(unittest.TestCase):
             self.assertIsNotNone(app.waiting_for_key)
         self.assertEqual(self.warnings.call_count, 0)
 
-        # Universal lock/system/dialog keys and numpad 1-9 are rejected with warning
+        # Universal lock/system/dialog keys (excluding Esc which cancels capture) and numpad 1-9 warn
         rejected_keys = [
             'Caps_Lock', 'Num_Lock', 'Scroll_Lock',
-            'Escape', 'Tab', 'Return', 'KP_Enter',
+            'Tab', 'Return', 'KP_Enter',
             'Print', 'Pause', 'Menu', 'App',
             'KP_1', 'KP_9',
         ]
@@ -500,6 +500,30 @@ class ShortcutRegressionTests(unittest.TestCase):
             self.assertIsNone(app.shortcuts['undo_move'])
             self.assertIsNotNone(app.waiting_for_key)
         self.assertEqual(self.warnings.call_count, len(rejected_keys))
+
+        # Esc during key capture cancels waiting cleanly WITHOUT warning and keeps popup open
+        result = app.capture_key(SimpleNamespace(keysym='Escape', char='\x1b', widget=popup))
+        self.assertEqual(result, 'break')
+        self.assertEqual(self.warnings.call_count, len(rejected_keys))
+        self.assertIsNone(app.waiting_for_key)
+        self.assertIsNone(app.prompt_label)
+        self.assertEqual(popup.bind('<Key>'), '')
+        self.assertTrue(popup.winfo_exists())
+        buttons = [c for c in popup.winfo_children() if isinstance(c, tk.Button)]
+        self.assertTrue(all(str(btn.cget('state')) == 'normal' for btn in buttons))
+
+        # Real <KeyPress-Escape> event while waiting cancels capture; next Esc closes popup
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
+        popup.focus_force()
+        app.root.update()
+        popup.event_generate('<KeyPress-Escape>', keysym='Escape')
+        app.root.update()
+        self.assertEqual(self.warnings.call_count, len(rejected_keys))
+        self.assertIsNone(app.waiting_for_key)
+        self.assertTrue(popup.winfo_exists())
+        self.assertEqual(app.shortcuts['undo_move'], None)
+
+        app.wait_for_key(popup, 'undo_move', app.shortcut_key_labels['undo_move'])
 
         # Common allowed keys like BackSpace and F2 still bind and save cleanly
         popup.focus_force()
@@ -519,6 +543,13 @@ class ShortcutRegressionTests(unittest.TestCase):
         self.assertEqual(saved['shortcuts']['undo_move'], 'BackSpace')
         self.assertEqual(saved['shortcuts']['toggle_sorting_mode'], 'F2')
 
+        # Now that key capture is idle, Esc closes the shortcuts popup
+        popup.focus_force()
+        app.root.update()
+        popup.event_generate('<KeyPress-Escape>', keysym='Escape')
+        app.root.update()
+        self.assertFalse(popup.winfo_exists())
+
     def test_load_settings_ignores_non_bindable_system_and_modifier_keys(self):
         settings_path = self.appdata / 'PhotoSorter' / 'settings.json'
         settings_path.parent.mkdir(parents=True, exist_ok=True)
@@ -529,6 +560,7 @@ class ShortcutRegressionTests(unittest.TestCase):
                 'select_source_folder': 'Control_L',
                 'select_all_destination_folders': 'Caps_Lock',
                 'select_specific_destination_folders': 'Return',
+                'resort_folder': 'Escape',
                 'set_shortcuts': 'Tab',
                 'toggle_sorting_mode': 'KP_1',
                 'undo_move': 'BackSpace',
@@ -541,11 +573,12 @@ class ShortcutRegressionTests(unittest.TestCase):
         self.assertIsNone(app.shortcuts['select_source_folder'])
         self.assertIsNone(app.shortcuts['select_all_destination_folders'])
         self.assertIsNone(app.shortcuts['select_specific_destination_folders'])
+        self.assertIsNone(app.shortcuts['resort_folder'])
         self.assertIsNone(app.shortcuts['set_shortcuts'])
         self.assertIsNone(app.shortcuts['toggle_sorting_mode'])
         self.assertEqual(app.shortcuts['undo_move'], 'BackSpace')
 
-        for blocked in ('Control_L', 'Caps_Lock', 'Return', 'Tab', 'KP_1'):
+        for blocked in ('Control_L', 'Caps_Lock', 'Return', 'Escape', 'Tab', 'KP_1'):
             self.assertFalse(app.root.bind_all(f'<KeyPress-{blocked}>'))
         self.assertTrue(app.root.bind_all('<KeyPress-BackSpace>'))
 
@@ -1543,3 +1576,373 @@ class UiLayoutAndControlsTests(unittest.TestCase):
         self.assertEqual(app._dest_folder_labels[0].cget('text'), '분류 폴더 1: 선택되지 않음')
         saved2 = json.loads(Path(app.get_settings_path()).read_text(encoding='utf-8'))
         self.assertEqual(saved2['destination_folders'], {})
+
+
+class DesktopConventionsAndReliabilityTests(unittest.TestCase):
+    def setUp(self):
+        workspace = TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        base = Path(workspace.name)
+        self.base = base
+        self.appdata = base / 'settings'
+        self.source = base / 'source'
+        self.dest = base / 'dest'
+        self.source.mkdir()
+        self.dest.mkdir()
+
+        self.enterContext(patch.dict(os.environ, {'APPDATA': str(self.appdata)}))
+        self.errors = self.enterContext(patch('photo_sorter.messagebox.showerror'))
+        self.infos = self.enterContext(patch('photo_sorter.messagebox.showinfo'))
+        self.warnings = self.enterContext(patch('photo_sorter.messagebox.showwarning'))
+
+    @staticmethod
+    def close_root(root):
+        try:
+            exists = root.winfo_exists()
+        except tk.TclError:
+            exists = False
+        if not exists:
+            return
+        root.unbind('<Configure>')
+        for callback in root.tk.splitlist(root.tk.call('after', 'info')):
+            root.after_cancel(callback)
+        root.destroy()
+
+    def _new_app(self, geometry='1080x720+-2000+-2000'):
+        root = tk.Tk()
+        self.addCleanup(self.close_root, root)
+        root.geometry(geometry)
+        root.update_idletasks()
+        return PhotoSorterApp(root)
+
+    def test_settings_atomic_save_and_corrupt_json_backup_recovery(self):
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(self.dest)}
+        self.assertTrue(app.save_settings())
+        settings_dir = Path(app.get_settings_path()).parent
+        self.assertEqual(list(settings_dir.glob('*.tmp')), [])
+        self.close_root(app.root)
+
+        # Corrupt JSON should back up and recover cleanly without startup crash
+        settings_path = Path(app.get_settings_path())
+        settings_path.write_text('{corrupted json', encoding='utf-8')
+        recovered = self._new_app()
+        self.assertEqual(recovered.source_folder, '')
+        self.assertEqual(recovered.destination_folders, {})
+        self.assertEqual(recovered.folder_presets, [])
+        self.assertTrue(list(settings_dir.glob('settings.json.corrupt.*.bak')))
+        self.assertIn('복구', recovered.feedback_label.cget('text'))
+        self.close_root(recovered.root)
+
+        # Non-directory paths, bad slot keys, self-overlap, and invalid sort option are sanitized
+        not_a_dir = self.base / 'regular_file.txt'
+        not_a_dir.write_text('file', encoding='utf-8')
+        bad_schema = {
+            'source_folder': str(self.source),
+            'destination_folders': {
+                'bad': str(self.dest),
+                '10': str(self.dest),
+                '1': str(not_a_dir),
+                '2': str(self.source),
+                '3': str(self.dest),
+            },
+            'selected_sort_option': '없는정렬기준',
+        }
+        settings_path.write_text(json.dumps(bad_schema, ensure_ascii=False), encoding='utf-8')
+        sanitized = self._new_app()
+        self.assertEqual(sanitized.destination_folders, {3: str(self.dest)})
+        self.assertEqual(sanitized.selected_sort_option.get(), sanitized.sort_options[0])
+
+    def test_exif_taken_date_closes_file_handle_and_parses_variants(self):
+        from PIL import ExifTags
+
+        p_new = self.source / 'b_newer.jpg'
+        p_old = self.source / 'a_older.jpg'
+
+        exif_old = Image.Exif()
+        exif_old.get_ifd(ExifTags.IFD.Exif)[36867] = '2023:05:01 08:30:00\x00'
+        Image.new('RGB', (20, 20), 'red').save(p_old, format='JPEG', exif=exif_old.tobytes())
+
+        exif_new = Image.Exif()
+        exif_new.get_ifd(ExifTags.IFD.Exif)[36868] = '2024-06-15 19:45:10'
+        Image.new('RGB', (20, 20), 'blue').save(p_new, format='JPEG', exif=exif_new.tobytes())
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(self.dest)}
+        app.selected_sort_option.set('촬영 날짜 내림차순')
+        app.load_photos()
+        self.assertEqual(app.photo_list, ['b_newer.jpg', 'a_older.jpg'])
+
+        # File handle from EXIF scan must be closed so Windows immediate move succeeds
+        app.move_photo(1)
+        app.root.update()
+        self.assertFalse(p_new.exists())
+        self.assertTrue((self.dest / 'b_newer.jpg').exists())
+
+    def test_natural_filename_sorting_extensions_and_sort_option_persistence(self):
+        for name in ('IMG_10.jpg', 'IMG_2.jpg', 'img_1.jfif', 'B_02.tif', '.hidden.jpg'):
+            if name.endswith('.tif') or name.endswith('.jpg') or name.endswith('.jfif'):
+                fmt = 'TIFF' if name.endswith('.tif') else 'JPEG'
+                Image.new('RGB', (16, 16), 'green').save(self.source / name, format=fmt)
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.load_photos()
+        self.assertEqual(app.photo_list, ['B_02.tif', 'img_1.jfif', 'IMG_2.jpg', 'IMG_10.jpg'])
+
+        app.selected_sort_option.set('파일 이름 내림차순')
+        app.on_sort_option_changed()
+        self.assertEqual(app.photo_list, ['IMG_10.jpg', 'IMG_2.jpg', 'img_1.jfif', 'B_02.tif'])
+        saved = json.loads(Path(app.get_settings_path()).read_text(encoding='utf-8'))
+        self.assertEqual(saved['selected_sort_option'], '파일 이름 내림차순')
+
+    def test_display_photo_iterative_skip_corrupt_files_and_cmyk_conversion(self):
+        # >1000 corrupt files exceeds Python recursion depth if display_photo recursed
+        for idx in range(1, 1051):
+            (self.source / f'bad_{idx:04d}.jpg').write_bytes(b'not-an-image' if idx % 2 else b'')
+        valid_cmyk = self.source / 'zz_valid_cmyk.jpg'
+        Image.new('CMYK', (60, 40), (0, 255, 255, 0)).save(valid_cmyk, format='JPEG')
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.load_photos()
+        self.assertEqual(app.current_photo_index, 1050)
+        self.assertEqual(app.current_photo_dimensions, (60, 40))
+        self.assertIsNotNone(app.photo_image)
+        self.assertEqual(self.errors.call_count, 0)
+
+        # When all remaining images are corrupt, sorting mode stops with a single error dialog
+        valid_cmyk.unlink()
+        app.is_sorting_mode = True
+        app.load_photos()
+        self.assertFalse(app.is_sorting_mode)
+        self.assertIsNone(app.photo_image)
+        self.assertEqual(self.errors.call_count, 1)
+
+    def test_self_destination_rejected_and_missing_folder_guards(self):
+        other_dest = self.base / 'other_dest'
+        other_dest.mkdir()
+        sample = self.source / 'sample.png'
+        Image.new('RGB', (20, 20), 'red').save(sample)
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.load_photos()
+
+        with patch('photo_sorter.filedialog.askdirectory', return_value=str(self.source)):
+            app.select_destination_folder_slot(1)
+        self.assertEqual(app.destination_folders, {})
+        self.assertEqual(self.warnings.call_count, 1)
+
+        with patch('photo_sorter.filedialog.askdirectory', side_effect=[str(self.source), str(other_dest), '']):
+            app.select_all_destination_folders()
+        self.assertEqual(app.destination_folders, {2: str(other_dest)})
+        self.assertEqual(self.warnings.call_count, 2)
+
+        app.select_specific_destination_folders()
+        dest_popup = app._dest_popup
+        dest_popup.geometry('700x500+-2000+-2000')
+        with patch('photo_sorter.filedialog.askdirectory', return_value=str(self.source)):
+            app.update_specific_folder(1, app._dest_folder_labels[0])
+        self.assertNotIn(1, app.destination_folders)
+        self.assertEqual(self.warnings.call_count, 3)
+        app._close_destination_popup(dest_popup)
+
+        # Deleted destination folder fails move cleanly without popping photo_list
+        other_dest.rmdir()
+        app.move_photo(2)
+        self.assertEqual(self.errors.call_count, 1)
+        self.assertTrue(sample.exists())
+        self.assertEqual(app.move_history, [])
+
+        # undo_move when source_folder was cleared restores file on disk without bad realpath('')
+        self.dest.mkdir(exist_ok=True)
+        app.destination_folders = {1: str(self.dest)}
+        app.move_photo(1)
+        app.source_folder = ''
+        app.photo_list = []
+        app.undo_move()
+        self.assertTrue(sample.exists())
+        self.assertEqual(app.photo_list, [])
+
+    def test_modal_blocks_shortcuts_ctrl_alt_ignored_numlock_allowed(self):
+        app = self._new_app()
+        calls = []
+        app.function_map['toggle_sorting_mode'] = lambda: calls.append('toggle')
+
+        # Windows Tk state=0x0008 (NumLock) allows bare shortcut; Ctrl (0x0004) and Alt (0x20000) block it
+        app.execute_shortcut(SimpleNamespace(state=0x0008), 'toggle_sorting_mode')
+        app.execute_shortcut(SimpleNamespace(state=0x0004), 'toggle_sorting_mode')
+        app.execute_shortcut(SimpleNamespace(state=0x20000), 'toggle_sorting_mode')
+        self.assertEqual(calls, ['toggle'])
+
+        # Open _dest_popup and _shortcut_popup both block global shortcuts
+        app.select_specific_destination_folders()
+        app._dest_popup.geometry('700x500+-2000+-2000')
+        self.assertTrue(app._has_active_modal())
+        self.assertEqual(app.execute_shortcut(SimpleNamespace(state=0), 'toggle_sorting_mode'), 'break')
+        app._close_destination_popup(app._dest_popup)
+
+        app.set_shortcuts()
+        app._shortcut_popup.geometry('520x380+-2000+-2000')
+        self.assertTrue(app._has_active_modal())
+        self.assertEqual(app.execute_shortcut(SimpleNamespace(state=0), 'toggle_sorting_mode'), 'break')
+        app._close_shortcuts_popup(app._shortcut_popup)
+        self.assertEqual(calls, ['toggle'])
+
+    def test_builtin_ctrl_z_f5_esc_exit_sorting_and_numpad_classification(self):
+        p1 = self.source / '01_first.png'
+        Image.new('RGB', (20, 20), 'red').save(p1)
+
+        app = self._new_app()
+        app.source_folder = str(self.source)
+        app.destination_folders = {1: str(self.dest)}
+        app.load_photos()
+        app.toggle_sorting_mode()
+
+        # Numpad KP_1 classifies photo when sorting
+        app.handle_keypress(SimpleNamespace(keysym='KP_1', char='', keycode=97, state=0))
+        self.assertFalse(p1.exists())
+        self.assertTrue((self.dest / '01_first.png').exists())
+
+        # Built-in Ctrl+Z undoes even when custom undo_move shortcut is None
+        self.assertIsNone(app.shortcuts['undo_move'])
+        app.handle_keypress(SimpleNamespace(keysym='z', char='\x1a', keycode=90, state=0x0004))
+        self.assertTrue(p1.exists())
+        self.assertFalse((self.dest / '01_first.png').exists())
+
+        # Also assigning 'z' to undo_move still executes undo ONCE on Ctrl+Z (Korean IME & real event)
+        orig_undo = app.undo_move
+        app.shortcuts['undo_move'] = 'z'
+        app._bind_shortcut('undo_move', 'z')
+        app.toggle_sorting_mode()
+        app.handle_keypress(SimpleNamespace(keysym='KP_1', char='', keycode=97, state=0))
+        app.toggle_sorting_mode()
+        with patch.object(app, 'undo_move', wraps=orig_undo) as spy_undo:
+            app.function_map['undo_move'] = spy_undo
+            app.handle_keypress(SimpleNamespace(keysym='??', char='', keycode=90, state=0x0004))
+            self.assertEqual(spy_undo.call_count, 1)
+        self.assertTrue(p1.exists())
+
+        app.toggle_sorting_mode()
+        app.handle_keypress(SimpleNamespace(keysym='KP_1', char='', keycode=97, state=0))
+        app.toggle_sorting_mode()
+        with patch.object(app, 'undo_move', wraps=orig_undo) as spy_undo2:
+            app.function_map['undo_move'] = spy_undo2
+            app.root.focus_force()
+            app.root.update()
+            app.root.event_generate('<Control-KeyPress-z>', keysym='z', state=0x0004)
+            app.root.update()
+            self.assertEqual(spy_undo2.call_count, 1)
+        self.assertTrue(p1.exists())
+        app.function_map['undo_move'] = orig_undo
+
+        # F5 refreshes current folder while keeping selected file
+        p2 = self.source / '02_second.png'
+        Image.new('RGB', (20, 20), 'blue').save(p2)
+        app.handle_keypress(SimpleNamespace(keysym='F5', char='', keycode=116, state=0))
+        self.assertEqual(app.photo_list, ['01_first.png', '02_second.png'])
+        self.assertEqual(app.current_photo_index, 0)
+
+        # Esc on main window exits sorting mode cleanly
+        if not app.is_sorting_mode:
+            app.toggle_sorting_mode()
+        self.assertTrue(app.is_sorting_mode)
+        app.handle_keypress(SimpleNamespace(keysym='Escape', char='\x1b', state=0))
+        self.assertFalse(app.is_sorting_mode)
+
+    def test_popup_centering_window_geometry_clamping_preset_editor_keys_and_cleanup(self):
+        # Off-screen saved geometry is clamped safely within virtual desktop bounds
+        settings_path = self.appdata / 'PhotoSorter' / 'settings.json'
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(
+            json.dumps({'window_geometry': '900x580+99999+99999', 'window_state': 'normal'}),
+            encoding='utf-8',
+        )
+        root = tk.Tk()
+        self.addCleanup(self.close_root, root)
+        root.withdraw()
+        app_withdrawn = PhotoSorterApp(root)
+        restored = app_withdrawn._compute_restored_window_geometry('900x580+99999+99999')
+        self.assertIsNotNone(restored)
+        rw, rh, rx, ry = restored
+        self.assertEqual((rw, rh), (900, 580))
+        self.assertLess(rx, 99999)
+        self.assertLess(ry, 99999)
+        self.assertEqual(app_withdrawn._saved_window_geometry, f'{rw}x{rh}{rx:+d}{ry:+d}')
+        self.close_root(root)
+
+        # Use mapped off-screen app for tooltip pruning + preset editor keyboard tests
+        app = self._new_app()
+
+        # Tooltip pruning: repeatedly opening/closing destination popup prunes dead entries
+        base_tips = len(app._tooltips)
+        for _ in range(3):
+            app.select_specific_destination_folders()
+            dp = app._dest_popup
+            dp.geometry('700x500+-2000+-2000')
+            app.root.update()
+            app._close_destination_popup(dp)
+            app.root.update()
+        self.assertEqual(len(app._tooltips), base_tips + 9)
+
+        # Preset editor Enter moves focus to Text, Ctrl+Enter saves immediately without inserting newline
+        app.open_presets_popup()
+        preset_popup = app._preset_popup
+        preset_popup.geometry('580x320+-2000+-2000')
+        app._open_preset_editor(preset_popup)
+        editor = app._preset_editor_popup
+        editor.geometry('450x300+-2000+-2000')
+        app.root.update()
+
+        entry = next(w for w in editor.winfo_children() if isinstance(w, tk.Entry))
+        text_box = next(w for w in editor.winfo_children() if isinstance(w, tk.Text))
+        entry.insert(0, '키보드프리셋')
+        entry.focus_force()
+        app.root.update()
+        entry.event_generate('<KeyPress-Return>', keysym='Return')
+        app.root.update()
+        self.assertEqual(editor.focus_get(), text_box)
+        text_box.insert('1.0', '하나, 둘')
+        text_box.event_generate('<Control-Return>', keysym='Return')
+        app.root.update()
+        self.assertIsNone(app._preset_editor_popup)
+        self.assertEqual(app.folder_presets, [{'name': '키보드프리셋', 'folders': ['하나', '둘']}])
+        app._close_presets_popup(preset_popup, app.root)
+
+        # Popup centering over an on-screen owner positions child inside owner bounds
+        if settings_path.exists():
+            settings_path.unlink()
+        center_root = tk.Tk()
+        self.addCleanup(self.close_root, center_root)
+        center_root.geometry('900x600+120+80')
+        center_root.update()
+        center_app = PhotoSorterApp(center_root)
+        center_root.update_idletasks()
+        ox = center_root.winfo_rootx()
+        oy = center_root.winfo_rooty()
+        ow = center_root.winfo_width()
+        oh = center_root.winfo_height()
+        center_app.set_shortcuts()
+        sc_popup = center_app._shortcut_popup
+        center_root.update_idletasks()
+        geom_match = PhotoSorterApp._GEOMETRY_RE.match(sc_popup.geometry())
+        self.assertIsNotNone(geom_match)
+        pw, ph, px, py = (int(g) for g in geom_match.groups())
+        self.assertGreaterEqual(px, ox)
+        self.assertGreaterEqual(py, oy)
+        self.assertLessEqual(px + pw, ox + ow)
+        self.assertLessEqual(py + ph, oy + oh)
+        center_app._close_shortcuts_popup(sc_popup)
+
+        # on_closing survives OSError from save_settings and destroys root cleanly
+        center_app.resize_job = center_app.root.after(5000, lambda: None)
+        with patch.object(center_app, 'save_settings', side_effect=OSError('disk full')):
+            center_app.on_closing()
+        try:
+            still_exists = bool(center_root.winfo_exists())
+        except tk.TclError:
+            still_exists = False
+        self.assertFalse(still_exists)
