@@ -15,7 +15,7 @@ import {
   resolvePeekActionFromEvent,
   sanitizeShortcutsMap,
 } from './shortcuts';
-import { AppStateMachine } from './state';
+import { AppStateMachine, AsyncSerialQueue } from './state';
 import type {
   AppSettings,
   FeedbackTone,
@@ -120,6 +120,10 @@ class PhotoSorterController {
   private persistedSourceFolderFallback = '';
   private settingsHydrated = false;
   private settingsSaveBlocked = false;
+  private readonly settingsSaveQueue = new AsyncSerialQueue();
+  private pendingCloseAfterBusy = false;
+  private isClosingWindow = false;
+  private lastDisplaySkippedCount = 0;
   private cancelPendingVideoWait: (() => void) | null = null;
 
   private readonly el = {
@@ -161,36 +165,44 @@ class PhotoSorterController {
         this.cancelPendingAndActivePeekForModal();
       },
       onAssignDestSlot: async (slot, folder) => {
-        const prevDests = { ...this.destinationFolders };
-        this.destinationFolders[String(slot)] = folder;
+        const key = String(slot);
+        const prevSlotPath = this.destinationFolders[key];
+        this.destinationFolders[key] = folder;
         this.renderChrome();
         const saved = await this.persistSettings(
           true,
           (s) => {
-            s.destination_folders[String(slot)] = folder;
+            s.destination_folders[key] = folder;
           },
           { refreshDestPaths: [folder] },
         );
         if (!saved) {
-          this.destinationFolders = prevDests;
+          if (prevSlotPath !== undefined) {
+            this.destinationFolders[key] = prevSlotPath;
+          } else {
+            delete this.destinationFolders[key];
+          }
           this.renderChrome();
           return;
         }
         this.setFeedback(`분류 폴더 [${slot}] 연결됨: ${baseName(folder)}`, 'info');
       },
       onClearDestSlot: async (slot) => {
-        const prevDests = { ...this.destinationFolders };
+        const key = String(slot);
+        const prevSlotPath = this.destinationFolders[key];
         const prevSorting = this.stateMachine.isSorting;
-        delete this.destinationFolders[String(slot)];
+        delete this.destinationFolders[key];
         if (Object.keys(this.destinationFolders).length === 0 && this.stateMachine.isSorting) {
           this.stateMachine.setSorting(false);
         }
         this.renderChrome();
         const saved = await this.persistSettings(true, (s) => {
-          delete s.destination_folders[String(slot)];
+          delete s.destination_folders[key];
         });
         if (!saved) {
-          this.destinationFolders = prevDests;
+          if (prevSlotPath !== undefined) {
+            this.destinationFolders[key] = prevSlotPath;
+          }
           this.stateMachine.setSorting(prevSorting);
           this.renderChrome();
           return;
@@ -377,6 +389,7 @@ class PhotoSorterController {
     } finally {
       this.stateMachine.endBusy();
       this.renderChrome();
+      this.flushPendingWindowClose();
     }
   }
 
@@ -404,7 +417,24 @@ class PhotoSorterController {
     };
   }
 
-  private async persistSettings(
+  private persistSettings(
+    userInitiated = false,
+    patchFn?: (s: AppSettings, fromReload: boolean) => boolean | void | Promise<boolean | void>,
+    options?: {
+      applyPatchToPayload?: boolean;
+      changesSourceFolder?: boolean;
+      refreshSource?: boolean;
+      getSourceScanToken?: () => string | null | undefined;
+      refreshDestPaths?: string[];
+      onSaved?: (saved: AppSettings) => void;
+    },
+  ): Promise<boolean> {
+    return this.settingsSaveQueue.enqueue(() =>
+      this.persistSettingsInner(userInitiated, patchFn, options),
+    );
+  }
+
+  private async persistSettingsInner(
     userInitiated = false,
     patchFn?: (s: AppSettings, fromReload: boolean) => boolean | void | Promise<boolean | void>,
     options?: {
@@ -677,13 +707,28 @@ class PhotoSorterController {
           await this.applyStartupDrop(resolved);
         }
       });
-      void win.onCloseRequested(async () => {
-        this.releaseVideoElement();
-        if (this.settingsHydrated && !this.settingsSaveBlocked) {
-          await this.captureWindowGeometry();
-          await this.persistSettings(false);
+      void win.onCloseRequested(async (event) => {
+        if (this.isClosingWindow) {
+          return;
         }
-        this.urlCache.clear();
+        if (this.stateMachine.isBusy) {
+          event.preventDefault();
+          this.pendingCloseAfterBusy = true;
+          this.setFeedback('진행 중인 파일 작업이 끝난 뒤 창을 닫습니다...', 'info');
+          return;
+        }
+        this.isClosingWindow = true;
+        event.preventDefault();
+        try {
+          this.releaseVideoElement();
+          if (this.settingsHydrated && !this.settingsSaveBlocked) {
+            await this.captureWindowGeometry();
+            await this.persistSettings(false);
+          }
+          this.urlCache.clear();
+        } finally {
+          await win.destroy();
+        }
       });
     } catch {
       // Safe no-op in non-Tauri Vitest runs
@@ -1041,10 +1086,13 @@ class PhotoSorterController {
       }
       this.photoList = scan.photos;
       this.currentPhotoIndex = scan.initial_index;
-      await this.displayCurrentPhoto();
+      const skipped = await this.displayCurrentPhoto();
       if (scanSeq !== this.scanToken) return;
 
       opts.onDoneFeedback(scan, cleared);
+      if (skipped > 0) {
+        this.setFeedback(`${this.lastFeedback[0]}${this.formatSkipSuffix(skipped)}`, this.lastFeedback[1]);
+      }
       succeeded = true;
       shouldNotifyEmpty = opts.notifyEmpty && this.photoList.length === 0;
     } catch (err) {
@@ -1057,6 +1105,9 @@ class PhotoSorterController {
       this.renderChrome();
     }
 
+    if (this.flushPendingWindowClose()) {
+      return;
+    }
     if (scanErrorMsg !== null) {
       await this.modals.openNotice('폴더 읽기 오류', scanErrorMsg);
       return;
@@ -1109,6 +1160,23 @@ class PhotoSorterController {
         }
       },
     });
+  }
+
+  private flushPendingWindowClose(): boolean {
+    if (!this.pendingCloseAfterBusy || this.stateMachine.isBusy || this.isClosingWindow) {
+      return false;
+    }
+    this.pendingCloseAfterBusy = false;
+    try {
+      void getCurrentWindow().close();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private formatSkipSuffix(skipped: number): string {
+    return skipped > 0 ? ` · 불러오기 실패 ${skipped}장 건너뜀` : '';
   }
 
   private notifyBusy(): void {
@@ -1476,8 +1544,9 @@ class PhotoSorterController {
     }
   }
 
-  private async displayCurrentPhoto(): Promise<void> {
-    if (this.stateMachine.activePeek !== null) return;
+  private async displayCurrentPhoto(): Promise<number> {
+    this.lastDisplaySkippedCount = 0;
+    if (this.stateMachine.activePeek !== null) return 0;
     const token = ++this.displayToken;
     this.cancelPendingVideoWait?.();
     this.cancelPendingVideoWait = null;
@@ -1489,12 +1558,15 @@ class PhotoSorterController {
     }
 
     let attempts = 0;
+    let skippedCount = 0;
     while (attempts < this.photoList.length) {
       const filename = this.photoList[this.currentPhotoIndex];
       const fullPath = joinPath(this.sourceFolder, filename);
       try {
         const entry = await this.loadPhotoUrl(fullPath);
-        if (token !== this.displayToken || this.stateMachine.activePeek !== null) return;
+        if (token !== this.displayToken || this.stateMachine.activePeek !== null) {
+          return skippedCount;
+        }
         this.currentMediaKind = entry.mediaKind;
         this.currentPhotoBadgeTags = entry.badgeTags;
         this.currentPhotoSidecars = entry.sidecars;
@@ -1513,11 +1585,13 @@ class PhotoSorterController {
             token !== this.displayToken ||
             this.stateMachine.activePeek !== null
           ) {
-            return;
+            return skippedCount;
           }
         } else {
           await this.decodeImageOffscreen(entry.url);
-          if (token !== this.displayToken || this.stateMachine.activePeek !== null) return;
+          if (token !== this.displayToken || this.stateMachine.activePeek !== null) {
+            return skippedCount;
+          }
           this.releaseVideoElement();
           this.el.stageImg.src = entry.url;
           this.currentVideoDurationSec = null;
@@ -1525,16 +1599,26 @@ class PhotoSorterController {
           this.el.stageImg.classList.remove('hidden');
           this.el.emptyState.classList.add('hidden');
         }
-        if (token !== this.displayToken || this.stateMachine.activePeek !== null) return;
+        if (token !== this.displayToken || this.stateMachine.activePeek !== null) {
+          return skippedCount;
+        }
         this.displayedPhotoPath = fullPath;
         this.displayedPhotoToken = entry.previewToken;
+        this.lastDisplaySkippedCount = skippedCount;
         this.renderChrome();
+        if (skippedCount > 0) {
+          this.setFeedback(`불러올 수 없는 사진 ${skippedCount}장을 건너뛰었습니다`, 'err');
+        }
         this.schedulePreload();
-        return;
+        return skippedCount;
       } catch {
-        if (token !== this.displayToken || this.stateMachine.activePeek !== null) return;
+        if (token !== this.displayToken || this.stateMachine.activePeek !== null) {
+          return skippedCount;
+        }
+        skippedCount += 1;
         attempts += 1;
         if (attempts >= this.photoList.length) {
+          this.lastDisplaySkippedCount = skippedCount;
           this.currentPhotoDimensions = null;
           this.currentVideoDurationSec = null;
           this.currentPhotoBadgeTags = '';
@@ -1542,19 +1626,23 @@ class PhotoSorterController {
           this.stateMachine.setSorting(false);
           this.showEmptyStage(!this.sourceFolder);
           this.renderChrome();
-          await this.modals.openNotice('오류', '유효한 이미지 또는 동영상 파일을 찾을 수 없습니다.');
-          return;
+          if (!this.pendingCloseAfterBusy && !this.isClosingWindow) {
+            await this.modals.openNotice('오류', '유효한 이미지 또는 동영상 파일을 찾을 수 없습니다.');
+          }
+          return skippedCount;
         }
         this.currentPhotoIndex = (this.currentPhotoIndex + 1) % this.photoList.length;
       }
     }
 
+    this.lastDisplaySkippedCount = skippedCount;
     this.currentPhotoDimensions = null;
     this.currentVideoDurationSec = null;
     this.currentPhotoBadgeTags = '';
     this.currentPhotoSidecars = [];
     this.showEmptyStage(!this.sourceFolder);
     this.renderChrome();
+    return skippedCount;
   }
 
   private schedulePreload(): void {
@@ -1602,10 +1690,13 @@ class PhotoSorterController {
       if (scanSeq !== this.scanToken) return null;
       this.photoList = scan.photos;
       this.currentPhotoIndex = scan.initial_index;
-      await this.displayCurrentPhoto();
+      const skipped = await this.displayCurrentPhoto();
       if (scanSeq !== this.scanToken) return null;
       if (this.photoList.length > 0) {
-        this.setFeedback(`${this.photoList.length}장의 사진을 불러왔습니다`, 'info');
+        this.setFeedback(
+          `${this.photoList.length}장의 사진을 불러왔습니다${this.formatSkipSuffix(skipped)}`,
+          'info',
+        );
       } else {
         this.setFeedback('선택한 원본 폴더에 사진이 없습니다', 'secondary');
         if (notifyEmpty) {
@@ -1679,8 +1770,11 @@ class PhotoSorterController {
         }
         this.photoList = scan.photos;
         this.currentPhotoIndex = scan.initial_index;
-        await this.displayCurrentPhoto();
-        this.setFeedback(`${this.photoList.length}장의 사진을 불러왔습니다`, 'info');
+        const skipped = await this.displayCurrentPhoto();
+        this.setFeedback(
+          `${this.photoList.length}장의 사진을 불러왔습니다${this.formatSkipSuffix(skipped)}`,
+          'info',
+        );
       } catch (err) {
         if (scanSeq === this.scanToken) {
           this.selectedSortOption = prevSort;
@@ -1691,6 +1785,9 @@ class PhotoSorterController {
       } finally {
         this.stateMachine.endBusy();
         this.renderChrome();
+      }
+      if (this.flushPendingWindowClose()) {
+        return;
       }
       if (sortErrorMsg !== null) {
         await this.modals.openNotice('폴더 읽기 오류', sortErrorMsg);
@@ -1900,24 +1997,32 @@ class PhotoSorterController {
         this.currentPhotoIndex = 0;
       }
       const sidecarSuffix = this.formatSidecarSuffix(record.sidecar_names);
-      await this.displayCurrentPhoto();
-      this.setFeedback(`이동됨: ${filename}${sidecarSuffix} → [${slot}] ${destName}`, 'ok');
+      const skipped = await this.displayCurrentPhoto();
+      this.setFeedback(
+        `이동됨: ${filename}${sidecarSuffix} → [${slot}] ${destName}${this.formatSkipSuffix(skipped)}`,
+        'ok',
+      );
     } catch (err) {
       moveError = String(err);
       this.urlCache.clear();
       this.moveHistoryCount = await api.getMoveHistoryCount().catch(() => this.moveHistoryCount);
       this.lastMovedRecord = await api.getLastMoved().catch(() => this.lastMovedRecord);
+      let skipped = 0;
       if (this.moveHistoryCount > prevHistCount) {
         await this.reloadPhotos(false);
+        skipped = this.lastDisplaySkippedCount;
       } else {
-        await this.displayCurrentPhoto();
+        skipped = await this.displayCurrentPhoto();
       }
-      this.setFeedback(`이동 실패: ${filename}`, 'err');
+      this.setFeedback(`이동 실패: ${filename}${this.formatSkipSuffix(skipped)}`, 'err');
     } finally {
       this.stateMachine.endBusy();
       this.renderChrome();
     }
 
+    if (this.flushPendingWindowClose()) {
+      return;
+    }
     if (moveError !== null) {
       await this.modals.openNotice('이동 오류', moveError);
     } else if (finished) {
@@ -1975,7 +2080,10 @@ class PhotoSorterController {
       const restoreLabel = restored.is_partial_recovery && !restored.restored_primary
         ? `${restored.filename} 잔여 동반 파일 정리`
         : `${restored.filename}${sidecarSuffix} 복원`;
-      this.setFeedback(`실행 취소됨: ${restoreLabel}`, 'info');
+      this.setFeedback(
+        `실행 취소됨: ${restoreLabel}${this.formatSkipSuffix(this.lastDisplaySkippedCount)}`,
+        'info',
+      );
     } catch (err) {
       undoError = String(err);
       this.urlCache.clear();
@@ -1986,12 +2094,18 @@ class PhotoSorterController {
       } else {
         await this.displayCurrentPhoto();
       }
-      this.setFeedback('실행 취소 실패', 'err');
+      this.setFeedback(
+        `실행 취소 실패${this.formatSkipSuffix(this.lastDisplaySkippedCount)}`,
+        'err',
+      );
     } finally {
       this.stateMachine.endBusy();
       this.renderChrome();
     }
 
+    if (this.flushPendingWindowClose()) {
+      return;
+    }
     if (undoError !== null) {
       const isManualRecovery =
         Boolean(this.lastMovedRecord?.has_manual_recovery) ||
@@ -2039,8 +2153,14 @@ class PhotoSorterController {
       this.stateMachine.endBusy();
       this.renderChrome();
     }
+    if (this.flushPendingWindowClose()) {
+      return;
+    }
     if (refreshed !== null) {
-      this.setFeedback(`폴더를 새로고침했습니다 (${this.photoList.length}장)`, 'info');
+      this.setFeedback(
+        `폴더를 새로고침했습니다 (${this.photoList.length}장)${this.formatSkipSuffix(this.lastDisplaySkippedCount)}`,
+        'info',
+      );
     }
   }
 

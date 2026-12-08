@@ -534,6 +534,14 @@ impl FileIdentity {
             && self.file_index_high == other.file_index_high
             && self.file_index_low == other.file_index_low
     }
+
+    pub fn matches_expected(&self, expected: &Self, object_id_only: bool) -> bool {
+        if object_id_only {
+            self.same_file_object(expected)
+        } else {
+            self == expected
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -587,6 +595,7 @@ pub struct BundleMoveEntry {
     pub is_primary: bool,
     pub expected_source_dir_identity: Option<DirIdentity>,
     pub expected_dest_dir_identity: Option<DirIdentity>,
+    pub match_object_id_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -623,6 +632,30 @@ fn clear_readonly_if_needed(path: &Path) {
     }
 }
 
+struct StagedTempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl StagedTempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for StagedTempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            clear_readonly_if_needed(&self.path);
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn io_error_from_win_err(err: windows::core::Error) -> std::io::Error {
     let hresult = err.code().0 as u32;
@@ -634,9 +667,16 @@ fn io_error_from_win_err(err: windows::core::Error) -> std::io::Error {
 }
 
 #[cfg(windows)]
-pub(crate) fn is_allowed_cloud_reparse_tag(tag: u32) -> bool {
-    use windows::Win32::System::SystemServices::{IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK};
-    (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD
+pub(crate) fn is_blocked_link_reparse_tag(tag: u32) -> bool {
+    use windows::Win32::System::SystemServices::{
+        IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+    };
+
+    const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
+    matches!(
+        tag,
+        IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_LX_SYMLINK
+    )
 }
 
 #[cfg(windows)]
@@ -686,40 +726,13 @@ fn inspect_regular_handle_reparse(
         )
         .map_err(|e| format!("리파스 포인트 태그 조회 실패: {}", io_error_from_win_err(e)))?;
     }
-    if is_allowed_cloud_reparse_tag(tag_info.ReparseTag) {
-        return Ok((info, true));
+    if is_blocked_link_reparse_tag(tag_info.ReparseTag) {
+        return Err("심볼릭 링크나 정션은 이동하거나 열 수 없습니다.".to_string());
     }
-    Err("심볼릭 링크나 지원하지 않는 리파스 포인트는 이동하거나 열 수 없습니다.".to_string())
+    Ok((info, true))
 }
 
-#[cfg(windows)]
-fn volume_fs_name_from_handle(file: &fs::File) -> Option<String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
-
-    let mut fs_name_buf = [0u16; 64];
-    let res = unsafe {
-        GetVolumeInformationByHandleW(
-            HANDLE(file.as_raw_handle()),
-            None,
-            None,
-            None,
-            None,
-            Some(&mut fs_name_buf),
-        )
-    };
-    if res.is_err() {
-        return None;
-    }
-    let len = fs_name_buf
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(fs_name_buf.len());
-    Some(String::from_utf16_lossy(&fs_name_buf[..len]))
-}
-
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn volume_supports_hard_links(file: &fs::File) -> Result<bool, String> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -760,17 +773,7 @@ fn query_file_id_128(file: &fs::File) -> Result<Option<(u64, [u8; 16])>, String>
     };
     match res {
         Ok(()) => Ok(Some((id_info.VolumeSerialNumber, id_info.FileId.Identifier))),
-        Err(err) => {
-            let io_err = io_error_from_win_err(err);
-            let unsupported_code = matches!(io_err.raw_os_error(), Some(1 | 50 | 87 | 120));
-            let confirmed_non_refs = volume_fs_name_from_handle(file)
-                .is_some_and(|fs| !fs.is_empty() && !fs.eq_ignore_ascii_case("ReFS"));
-            if unsupported_code && confirmed_non_refs {
-                Ok(None)
-            } else {
-                Err(format!("128비트 파일 ID 조회 실패: {}", io_err))
-            }
-        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -1015,7 +1018,7 @@ pub fn pin_verified_dir(
         ));
     }
     #[cfg(windows)]
-    let pinned_dir = final_path_from_handle(&handle)?;
+    let pinned_dir = final_path_from_handle(&handle).unwrap_or_else(|_| dir.to_path_buf());
     #[cfg(not(windows))]
     let pinned_dir = dir.to_path_buf();
 
@@ -1029,7 +1032,7 @@ pub fn open_pinned_dir_for_scan(dir: &Path) -> Result<(fs::File, PathBuf, DirIde
     let (handle, actual_id) = open_dir_handle(dir)?;
 
     #[cfg(windows)]
-    let pinned_dir = final_path_from_handle(&handle)?;
+    let pinned_dir = final_path_from_handle(&handle).unwrap_or_else(|_| dir.to_path_buf());
     #[cfg(not(windows))]
     let pinned_dir = dir.to_path_buf();
 
@@ -1326,7 +1329,7 @@ fn delete_via_open_handle_impl(
     file: &fs::File,
     attrs: u32,
     allow_ex: bool,
-    allow_hardlink_volume_legacy_fallback: bool,
+    _allow_hardlink_volume_legacy_fallback: bool,
 ) -> Result<DeleteDispositionMode, String> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
@@ -1340,35 +1343,24 @@ fn delete_via_open_handle_impl(
     let handle = HANDLE(file.as_raw_handle());
     let had_readonly = (attrs & FILE_ATTRIBUTE_READONLY.0) != 0;
     if had_readonly {
-        let ex_err_detail = if allow_ex {
+        if allow_ex {
             let disp_ex = FILE_DISPOSITION_INFO_EX {
                 Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
                     FILE_DISPOSITION_FLAG_DELETE.0
                         | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
                 ),
             };
-            match unsafe {
+            if unsafe {
                 SetFileInformationByHandle(
                     handle,
                     FileDispositionInfoEx,
                     &disp_ex as *const FILE_DISPOSITION_INFO_EX as *const core::ffi::c_void,
                     std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
                 )
-            } {
-                Ok(()) => return Ok(DeleteDispositionMode::Ex),
-                Err(e) => io_error_from_win_err(e).to_string(),
             }
-        } else {
-            "FileDispositionInfoEx 비활성화 테스트".to_string()
-        };
-
-        if !allow_hardlink_volume_legacy_fallback {
-            let hardlinks_possible = volume_supports_hard_links(file).unwrap_or(true);
-            if hardlinks_possible {
-                return Err(format!(
-                    "읽기 전용 파일의 하드링크 공유 속성을 변경하지 않고 삭제할 수 없어 작업을 중단했습니다: {}",
-                    ex_err_detail
-                ));
+            .is_ok()
+            {
+                return Ok(DeleteDispositionMode::Ex);
             }
         }
 
@@ -1725,29 +1717,28 @@ fn list_alternate_data_streams(file: &fs::File) -> Result<Vec<(String, i64)>, St
 }
 
 #[cfg(windows)]
-fn copy_alternate_data_streams(
+fn copy_alternate_data_streams_with_target_support(
     src_file: &fs::File,
     src_id: &FileIdentity,
     staged_file: &fs::File,
     streams: &[(String, i64)],
+    target_supports_named_streams: bool,
 ) -> Result<Vec<fs::File>, String> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::{
         FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_WRITE_DATA,
     };
 
-    if streams.is_empty() {
+    if streams.is_empty() || !target_supports_named_streams {
         return Ok(Vec::new());
     }
-    if !volume_supports_named_streams(staged_file)? {
-        return Err(
-            "원본 파일에 NTFS 대체 데이터 스트림(ADS)이 포함되어 있으나 대상 볼륨이 이를 지원하지 않아 이동을 중단했습니다."
-                .to_string(),
-        );
-    }
 
-    let src_base = raw_final_path_from_handle(src_file)?;
-    let dst_base = raw_final_path_from_handle(staged_file)?;
+    let Ok(src_base) = raw_final_path_from_handle(src_file) else {
+        return Ok(Vec::new());
+    };
+    let Ok(dst_base) = raw_final_path_from_handle(staged_file) else {
+        return Ok(Vec::new());
+    };
     const ALL_SHARE: u32 = 1 | 2 | 4;
     let src_ads_share = FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0; // Deny external writers while open!
     let mut held_src_handles = Vec::with_capacity(streams.len());
@@ -1830,27 +1821,31 @@ fn validate_move_endpoints(source_path: &Path, destination_path: &Path) -> Resul
 }
 
 #[cfg(windows)]
-fn open_locked_source_for_same_volume_move(
+fn open_locked_source_for_same_volume_move_with_mode(
     source_path: &Path,
     expected_identity: Option<&FileIdentity>,
+    match_object_id_only: bool,
 ) -> Result<(fs::File, windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION, FileIdentity), String> {
-    use windows::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_READ};
+    use windows::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
 
     const FILE_READ_ATTRIBUTES_FLAG: u32 = 0x80;
+    const SAME_VOLUME_RETRY_ATTEMPTS: usize = 25;
+    const RETRY_DELAY_MS: u64 = 50;
     let desired_access = DELETE.0 | FILE_READ_ATTRIBUTES_FLAG;
+    let share_mode = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0;
 
     let mut src_file_opt: Option<(fs::File, FileIdentity)> = None;
     let mut last_open_err: Option<std::io::Error> = None;
-    for attempt in 0..6 {
-        match open_regular_file_no_follow(source_path, desired_access, FILE_SHARE_READ.0) {
+    for attempt in 0..SAME_VOLUME_RETRY_ATTEMPTS {
+        match open_regular_file_no_follow(source_path, desired_access, share_mode) {
             Ok(pair) => {
                 src_file_opt = Some(pair);
                 break;
             }
             Err(err) => {
-                if err.raw_os_error() == Some(32) && attempt < 5 {
+                if err.raw_os_error() == Some(32) && attempt + 1 < SAME_VOLUME_RETRY_ATTEMPTS {
                     last_open_err = Some(err);
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
                     continue;
                 }
                 if err.raw_os_error() == Some(32) {
@@ -1871,7 +1866,7 @@ fn open_locked_source_for_same_volume_move(
     })?;
 
     if let Some(exp) = expected_identity {
-        if src_id != *exp {
+        if !src_id.matches_expected(exp, match_object_id_only) {
             return Err(format!(
                 "대상 파일이 외부에서 변경되었거나 다른 파일로 교체되었습니다.\n{}",
                 source_path.display()
@@ -1881,6 +1876,14 @@ fn open_locked_source_for_same_volume_move(
 
     let src_info = win_file_info_from_handle(&src_file)?;
     Ok((src_file, src_info, src_id))
+}
+
+#[cfg(all(windows, test))]
+fn open_locked_source_for_same_volume_move(
+    source_path: &Path,
+    expected_identity: Option<&FileIdentity>,
+) -> Result<(fs::File, windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION, FileIdentity), String> {
+    open_locked_source_for_same_volume_move_with_mode(source_path, expected_identity, false)
 }
 
 #[cfg(windows)]
@@ -1924,9 +1927,11 @@ where
         | FILE_WRITE_ATTRIBUTES.0;
     let min_access = FILE_READ_DATA.0 | FILE_READ_EA.0 | DELETE.0 | FILE_READ_ATTRIBUTES_FLAG;
 
+    const CROSS_VOLUME_RETRY_ATTEMPTS: usize = 25;
+    const CROSS_VOLUME_RETRY_DELAY_MS: u64 = 50;
     let mut upgraded_opt: Option<(fs::File, FileIdentity)> = None;
     let mut last_err: Option<std::io::Error> = None;
-    for attempt in 0..6 {
+    for attempt in 0..CROSS_VOLUME_RETRY_ATTEMPTS {
         let attempt_res = open_regular_file_no_follow(effective_src, full_access, FILE_SHARE_READ.0)
             .or_else(|err| {
                 if err.kind() == std::io::ErrorKind::PermissionDenied {
@@ -1942,9 +1947,9 @@ where
                 break;
             }
             Err(err) => {
-                if err.raw_os_error() == Some(32) && attempt < 5 {
+                if err.raw_os_error() == Some(32) && attempt + 1 < CROSS_VOLUME_RETRY_ATTEMPTS {
                     last_err = Some(err);
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    std::thread::sleep(std::time::Duration::from_millis(CROSS_VOLUME_RETRY_DELAY_MS));
                     continue;
                 }
                 if err.raw_os_error() == Some(32) {
@@ -2030,44 +2035,65 @@ where
         )));
     }
 
-    let ads_streams = list_alternate_data_streams(&src_file).map_err(SingleMoveError::plain)?;
-
     let dest_folder = destination_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let temp_dir = Builder::new()
-        .prefix(".ps_tmp_")
-        .tempdir_in(dest_folder)
-        .map_err(|e| SingleMoveError::plain(format!("임시 스테이징 폴더를 만들 수 없습니다: {}", e)))?;
-    let staged_path = temp_dir.path().join("photo");
 
     const FILE_READ_ATTRIBUTES_FLAG: u32 = 0x80;
     let staged_access =
         FILE_WRITE_DATA.0 | DELETE.0 | FILE_WRITE_ATTRIBUTES.0 | FILE_READ_ATTRIBUTES_FLAG;
 
-    let mut staged_file = fs::OpenOptions::new()
-        .write(true)
-        .access_mode(staged_access)
-        .share_mode(FILE_SHARE_READ.0)
-        .create_new(true)
-        .open(&staged_path)
+    let named_staged = Builder::new()
+        .prefix(".ps_tmp_")
+        .suffix(".tmp")
+        .rand_bytes(10)
+        .disable_cleanup(true)
+        .make_in(dest_folder, |path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .access_mode(staged_access)
+                .share_mode(FILE_SHARE_READ.0)
+                .create_new(true)
+                .open(path)
+        })
         .map_err(|e| SingleMoveError::plain(format!("임시 스테이징 파일 생성 실패: {}", e)))?;
+    let (mut staged_file, staged_temp_path) = named_staged.into_parts();
+    let staged_path = staged_temp_path.to_path_buf();
+    drop(staged_temp_path);
+    let mut staged_guard = StagedTempFileGuard::new(staged_path.clone());
+
+    let target_supports_ads = volume_supports_named_streams(&staged_file).unwrap_or(false);
+    let ads_streams = if target_supports_ads {
+        match list_alternate_data_streams(&src_file) {
+            Ok(streams) => streams,
+            Err(err) => {
+                drop(staged_file);
+                return Err(SingleMoveError::plain(err));
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     if let Err(err) = std::io::copy(&mut src_file, &mut staged_file) {
         drop(staged_file);
-        clear_readonly_if_needed(&staged_path);
         return Err(SingleMoveError::plain(format!(
             "파일 복사 중 오류가 발생했습니다: {}",
             err
         )));
     }
 
-    let held_src_ads = match copy_alternate_data_streams(&src_file, &src_id, &staged_file, &ads_streams) {
+    let held_src_ads = match copy_alternate_data_streams_with_target_support(
+        &src_file,
+        &src_id,
+        &staged_file,
+        &ads_streams,
+        target_supports_ads,
+    ) {
         Ok(handles) => handles,
         Err(err) => {
             drop(staged_file);
-            clear_readonly_if_needed(&staged_path);
             return Err(SingleMoveError::plain(err));
         }
     };
@@ -2075,7 +2101,6 @@ where
     if let Err(err) = staged_file.sync_all() {
         drop(held_src_ads);
         drop(staged_file);
-        clear_readonly_if_needed(&staged_path);
         return Err(SingleMoveError::plain(format!(
             "임시 파일 디스크 동기화 실패: {}",
             err
@@ -2092,7 +2117,6 @@ where
     } {
         drop(held_src_ads);
         drop(staged_file);
-        clear_readonly_if_needed(&staged_path);
         return Err(SingleMoveError::plain(format!(
             "대상 파일 시각 보존 실패로 이동을 중단했습니다: {}",
             io_error_from_win_err(time_err)
@@ -2103,7 +2127,6 @@ where
     if let Err(err) = rename_handle_no_overwrite(&staged_file, destination_path) {
         drop(held_src_ads);
         drop(staged_file);
-        clear_readonly_if_needed(&staged_path);
         if is_overwrite_collision_error(&err) {
             return Err(SingleMoveError::plain(format!(
                 "같은 이름의 파일 또는 폴더가 있습니다.\n{}",
@@ -2115,6 +2138,7 @@ where
             err
         )));
     }
+    staged_guard.disarm();
 
     let full_preservable = src_info.dwFileAttributes
         & (FILE_ATTRIBUTE_READONLY.0
@@ -2196,10 +2220,16 @@ where
     };
 
     // Pre-DeletePending ADS/EA check before marking source for deletion.
-    let pre_streams = list_alternate_data_streams(&src_file);
     let pre_ea = file_ea_size(&src_file);
-    let pre_metadata_changed = pre_streams.as_ref().map(|v| v != &ads_streams).unwrap_or(true)
-        || pre_ea.map(|sz| sz > 0).unwrap_or(true);
+    let pre_streams_changed = if target_supports_ads {
+        list_alternate_data_streams(&src_file)
+            .as_ref()
+            .map(|v| v != &ads_streams)
+            .unwrap_or(true)
+    } else {
+        false
+    };
+    let pre_metadata_changed = pre_streams_changed || pre_ea.map(|sz| sz > 0).unwrap_or(true);
     if pre_metadata_changed {
         drop(held_src_ads);
         return match delete_via_open_handle(&staged_file, final_attrs, true) {
@@ -2278,10 +2308,16 @@ where
     };
 
     // Re-verify ADS/EA AFTER DeletePending so no writer could have added/modified streams before unlink lock took effect.
-    let streams_after = list_alternate_data_streams(&src_file);
     let ea_after = file_ea_size(&src_file);
-    let metadata_changed = streams_after.as_ref().map(|v| v != &ads_streams).unwrap_or(true)
-        || ea_after.map(|sz| sz > 0).unwrap_or(true);
+    let streams_changed = if target_supports_ads {
+        list_alternate_data_streams(&src_file)
+            .as_ref()
+            .map(|v| v != &ads_streams)
+            .unwrap_or(true)
+    } else {
+        false
+    };
+    let metadata_changed = streams_changed || ea_after.map(|sz| sz > 0).unwrap_or(true);
     if metadata_changed {
         let cancel_res = cancel_hook()
             .and_then(|()| cancel_delete_via_open_handle(&src_file, delete_mode, src_info.dwFileAttributes));
@@ -2412,21 +2448,31 @@ where
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let temp_dir = Builder::new()
+        let named_staged = Builder::new()
             .prefix(".ps_tmp_")
-            .tempdir_in(dest_folder)
-            .map_err(|e| SingleMoveError::plain(format!("임시 스테이징 폴더를 만들 수 없습니다: {}", e)))?;
-        let staged_path = temp_dir.path().join("photo");
+            .suffix(".tmp")
+            .rand_bytes(10)
+            .disable_cleanup(true)
+            .make_in(dest_folder, |path| {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+            })
+            .map_err(|e| SingleMoveError::plain(format!("임시 스테이징 파일 생성 실패: {}", e)))?;
+        let (staged_handle, staged_temp_path) = named_staged.into_parts();
+        drop(staged_handle);
+        let staged_path = staged_temp_path.to_path_buf();
+        drop(staged_temp_path);
+        let mut staged_guard = StagedTempFileGuard::new(staged_path.clone());
 
         if let Err(err) = fs::copy(source_path, &staged_path) {
-            clear_readonly_if_needed(&staged_path);
             return Err(SingleMoveError::plain(format!(
                 "파일 복사 중 오류가 발생했습니다: {}",
                 err
             )));
         }
         if let Err(err) = rename_no_overwrite(&staged_path, destination_path) {
-            clear_readonly_if_needed(&staged_path);
             if is_overwrite_collision_error(&err) {
                 return Err(SingleMoveError::plain(format!(
                     "같은 이름의 파일 또는 폴더가 있습니다.\n{}",
@@ -2438,6 +2484,7 @@ where
                 err
             )));
         }
+        staged_guard.disarm();
         let staged_identity =
             file_identity_from_path_no_follow(destination_path).map_err(SingleMoveError::plain)?;
         if let Err(err) = fs::remove_file(source_path) {
@@ -2525,13 +2572,14 @@ pub(crate) fn move_via_staging(
     move_via_staging_with_hooks(source_path, destination_path, || Ok(()), |_| {})
 }
 
-pub fn move_without_overwrite_checked(
+pub fn move_without_overwrite_with_match_mode(
     source_path: &Path,
     destination_path: &Path,
     expected_identity: Option<&FileIdentity>,
     is_primary: bool,
     expected_source_dir_identity: Option<&DirIdentity>,
     expected_dest_dir_identity: Option<&DirIdentity>,
+    match_object_id_only: bool,
 ) -> Result<FileIdentity, SingleMoveError> {
     let (_pinned_src_guard, effective_src) = match expected_source_dir_identity {
         Some(dir_id) => {
@@ -2554,9 +2602,12 @@ pub fn move_without_overwrite_checked(
 
     #[cfg(windows)]
     {
-        let (src_file, _src_info, src_id) =
-            open_locked_source_for_same_volume_move(&effective_src, expected_identity)
-                .map_err(SingleMoveError::plain)?;
+        let (src_file, _src_info, src_id) = open_locked_source_for_same_volume_move_with_mode(
+            &effective_src,
+            expected_identity,
+            match_object_id_only,
+        )
+        .map_err(SingleMoveError::plain)?;
 
         match rename_handle_no_overwrite(&src_file, &effective_dest) {
             Ok(()) => {
@@ -2637,7 +2688,7 @@ pub fn move_without_overwrite_checked(
         let pre_identity =
             file_identity_from_path_no_follow(&effective_src).map_err(SingleMoveError::plain)?;
         if let Some(exp) = expected_identity {
-            if pre_identity != *exp {
+            if !pre_identity.matches_expected(exp, match_object_id_only) {
                 return Err(SingleMoveError::plain(format!(
                     "대상 파일이 외부에서 변경되었거나 다른 파일로 교체되었습니다.\n{}",
                     effective_src.display()
@@ -2676,6 +2727,44 @@ pub fn move_without_overwrite_checked(
     }
 }
 
+pub fn move_without_overwrite_checked(
+    source_path: &Path,
+    destination_path: &Path,
+    expected_identity: Option<&FileIdentity>,
+    is_primary: bool,
+    expected_source_dir_identity: Option<&DirIdentity>,
+    expected_dest_dir_identity: Option<&DirIdentity>,
+) -> Result<FileIdentity, SingleMoveError> {
+    move_without_overwrite_with_match_mode(
+        source_path,
+        destination_path,
+        expected_identity,
+        is_primary,
+        expected_source_dir_identity,
+        expected_dest_dir_identity,
+        false,
+    )
+}
+
+pub fn move_without_overwrite_for_undo(
+    source_path: &Path,
+    destination_path: &Path,
+    expected_identity: Option<&FileIdentity>,
+    is_primary: bool,
+    expected_source_dir_identity: Option<&DirIdentity>,
+    expected_dest_dir_identity: Option<&DirIdentity>,
+) -> Result<FileIdentity, SingleMoveError> {
+    move_without_overwrite_with_match_mode(
+        source_path,
+        destination_path,
+        expected_identity,
+        is_primary,
+        expected_source_dir_identity,
+        expected_dest_dir_identity,
+        true,
+    )
+}
+
 pub fn move_without_overwrite(
     source_path: &Path,
     destination_path: &Path,
@@ -2707,7 +2796,7 @@ where
         match file_identity_from_path_no_follow(&entry.source_path) {
             Ok(cur_id) => {
                 if let Some(ref exp) = entry.expected_identity {
-                    if cur_id != *exp {
+                    if !cur_id.matches_expected(exp, entry.match_object_id_only) {
                         return Err(BundleMoveError {
                             message: format!(
                                 "대상 파일이 외부에서 변경되었거나 다른 파일로 교체되었습니다.\n{}",
@@ -2952,6 +3041,7 @@ pub fn move_bundle_without_overwrite(
             is_primary: idx == 0,
             expected_source_dir_identity: None,
             expected_dest_dir_identity: None,
+            match_object_id_only: false,
         })
         .collect();
     move_bundle_entries_without_overwrite(&entries)
@@ -3204,6 +3294,7 @@ mod tests {
                 is_primary: true,
                 expected_source_dir_identity: None,
                 expected_dest_dir_identity: None,
+                match_object_id_only: false,
             },
             BundleMoveEntry {
                 source_path: f2.clone(),
@@ -3212,6 +3303,7 @@ mod tests {
                 is_primary: false,
                 expected_source_dir_identity: None,
                 expected_dest_dir_identity: None,
+                match_object_id_only: false,
             },
         ];
 
@@ -3262,6 +3354,7 @@ mod tests {
                 is_primary: true,
                 expected_source_dir_identity: Some(dst_dir_id.clone()),
                 expected_dest_dir_identity: Some(src_dir_id.clone()),
+                match_object_id_only: false,
             },
             BundleMoveEntry {
                 source_path: f2.clone(),
@@ -3270,6 +3363,7 @@ mod tests {
                 is_primary: false,
                 expected_source_dir_identity: Some(src_dir_id.clone()),
                 expected_dest_dir_identity: Some(dst_dir_id.clone()),
+                match_object_id_only: false,
             },
         ];
         let mut step = 0usize;
@@ -3316,6 +3410,7 @@ mod tests {
                 is_primary: true,
                 expected_source_dir_identity: Some(dst_dir_id.clone()),
                 expected_dest_dir_identity: Some(src_dir_id.clone()),
+                match_object_id_only: false,
             },
             BundleMoveEntry {
                 source_path: f2.clone(),
@@ -3324,6 +3419,7 @@ mod tests {
                 is_primary: false,
                 expected_source_dir_identity: Some(src_dir_id),
                 expected_dest_dir_identity: Some(dst_dir_id),
+                match_object_id_only: false,
             },
         ];
         let err4 = move_bundle_entries_with_mover(&rb_src_entries, |s, d, exp, is_p, exp_src, exp_dst| {
@@ -3904,14 +4000,20 @@ mod tests {
             assert_ne!(info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0, 0);
         }
 
-        // 3. When FileDispositionInfoEx is unavailable on hardlink-capable volumes, refuse legacy fallback even on single-link read-only files!
+        // 3. v2.2.2 F7: When FileDispositionInfoEx is unavailable on hardlink-capable volumes,
+        //    fall back cleanly to READONLY clearing + FileDispositionInfo (restoring READONLY on cancel).
         let (h_d, _) = open_regular_file_no_follow(&src_d, 0x0001_0180, 1).unwrap();
         let d_info = win_file_info_from_handle(&h_d).unwrap();
         assert!(d_info.nNumberOfLinks >= 2);
-        let fallback_err =
-            delete_via_open_handle_impl(&h_d, d_info.dwFileAttributes, false, false)
-                .unwrap_err();
-        assert!(fallback_err.contains("하드링크 공유 속성"));
+        let fallback_mode =
+            delete_via_open_handle_impl(&h_d, d_info.dwFileAttributes, false, false).unwrap();
+        assert_eq!(
+            fallback_mode,
+            DeleteDispositionMode::Legacy {
+                cleared_readonly: true
+            }
+        );
+        cancel_delete_via_open_handle(&h_d, fallback_mode, d_info.dwFileAttributes).unwrap();
         let d_after = win_file_info_from_handle(&h_d).unwrap();
         assert_ne!(d_after.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0, 0);
         drop(h_d);
@@ -3925,16 +4027,20 @@ mod tests {
         let (h_single, _) = open_regular_file_no_follow(&src_single, 0x0001_0180, 1).unwrap();
         let single_info = win_file_info_from_handle(&h_single).unwrap();
         assert_eq!(single_info.nNumberOfLinks, 1);
-        let single_fallback_err =
+        let single_mode =
             delete_via_open_handle_impl(&h_single, single_info.dwFileAttributes, false, false)
-                .unwrap_err();
-        assert!(single_fallback_err.contains("하드링크 공유 속성"));
-        let single_after = win_file_info_from_handle(&h_single).unwrap();
-        assert_ne!(single_after.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0, 0);
+                .unwrap();
+        assert_eq!(
+            single_mode,
+            DeleteDispositionMode::Legacy {
+                cleared_readonly: true
+            }
+        );
         drop(h_single);
+        assert!(!src_single.exists());
 
         // Clear READONLY so tempdir cleanup succeeds cleanly.
-        for p in [&dst_a, &src_b, &src_c, &src_d, &src_single] {
+        for p in [&dst_a, &src_b, &src_c, &src_d] {
             if let Ok((fh, _)) = open_regular_file_no_follow(p, 0x180, 7) {
                 let _ = set_readonly_attr_on_handle(&fh, 0x80);
             }
@@ -4071,5 +4177,117 @@ mod tests {
         assert!(dst.exists());
         assert_eq!(fs::read(&dst).unwrap(), b"same-volume-minimal-access");
         assert!(moved_id.same_file_object(&src_id));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocked_link_reparse_tags_reject_symlinks_and_junctions_while_allowing_wof_and_cloud() {
+        use windows::Win32::System::SystemServices::{
+            IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_1, IO_REPARSE_TAG_DEDUP,
+            IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_WOF,
+        };
+
+        assert!(is_blocked_link_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+        assert!(is_blocked_link_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT));
+        assert!(is_blocked_link_reparse_tag(0xA000_001D)); // IO_REPARSE_TAG_LX_SYMLINK
+        assert!(!is_blocked_link_reparse_tag(IO_REPARSE_TAG_WOF));
+        assert!(!is_blocked_link_reparse_tag(IO_REPARSE_TAG_DEDUP));
+        assert!(!is_blocked_link_reparse_tag(IO_REPARSE_TAG_CLOUD));
+        assert!(!is_blocked_link_reparse_tag(IO_REPARSE_TAG_CLOUD_1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ads_skipped_gracefully_when_target_volume_lacks_named_streams_and_temp_file_cleans_up_without_dir() {
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        // F2: Even with Zone.Identifier ADS present, target_supports_named_streams=false drops ADS cleanly without error.
+        let src = src_dir.join("downloaded.jpg");
+        let staged = dst_dir.join("staged_probe.tmp");
+        fs::write(&src, b"jpg-bytes").unwrap();
+        fs::write(&staged, b"jpg-bytes").unwrap();
+        let zone_ads = format!("{}:Zone.Identifier:$DATA", src.display());
+        let _ = fs::write(&zone_ads, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        let (src_h, src_id) = open_regular_file_no_follow(&src, 0x80, 7).unwrap();
+        let staged_h = fs::File::open(&staged).unwrap();
+        let streams = list_alternate_data_streams(&src_h).unwrap_or_default();
+        let held = copy_alternate_data_streams_with_target_support(
+            &src_h,
+            &src_id,
+            &staged_h,
+            &streams,
+            false,
+        )
+        .unwrap();
+        assert!(held.is_empty());
+        drop(held);
+        drop(src_h);
+        drop(staged_h);
+
+        // Pass 8 P1 (#10): failed staging move uses a single temp file (never a .ps_tmp_* subdir)
+        // and leaves unrelated files in dst_dir completely untouched.
+        let unrelated = dst_dir.join("unrelated.txt");
+        fs::write(&unrelated, b"keep-me").unwrap();
+        let dst_collision = dst_dir.join("downloaded.jpg");
+        fs::write(&dst_collision, b"existing-target").unwrap();
+
+        let err = move_via_staging(&src, &dst_collision).unwrap_err();
+        assert!(err.contains("같은 이름"), "unexpected error: {}", err);
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep-me");
+        let leftover_tmp: Vec<_> = fs::read_dir(&dst_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".ps_tmp_")
+            })
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "no .ps_tmp_* file or folder may remain: {:?}",
+            leftover_tmp
+        );
+    }
+
+    #[test]
+    fn undo_match_mode_allows_in_place_mtime_or_size_change_while_forward_strict_move_rejects() {
+        let tmp = tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let src = src_dir.join("edit_me.jpg");
+        let dst = dst_dir.join("edit_me.jpg");
+        fs::write(&src, b"original-123").unwrap();
+        let orig_id = file_identity_from_path_no_follow(&src).unwrap();
+
+        let moved_id =
+            move_without_overwrite_checked(&src, &dst, Some(&orig_id), true, None, None).unwrap();
+
+        // Modify moved file IN PLACE (same file object ID, larger size -> changed FileIdentity).
+        fs::write(&dst, b"rotated-and-saved-in-place-123456").unwrap();
+        let edited_id = file_identity_from_path_no_follow(&dst).unwrap();
+        assert!(edited_id.same_file_object(&moved_id));
+        assert_ne!(edited_id, moved_id);
+
+        // Strict forward check rejects mismatch.
+        let strict_err =
+            move_without_overwrite_checked(&dst, &src, Some(&moved_id), true, None, None)
+                .unwrap_err();
+        assert!(strict_err.message.contains("외부에서 변경"));
+        assert!(dst.exists());
+        assert!(!src.exists());
+
+        // Undo check matches by object ID only and succeeds.
+        move_without_overwrite_for_undo(&dst, &src, Some(&moved_id), true, None, None).unwrap();
+        assert!(src.exists());
+        assert!(!dst.exists());
+        assert_eq!(fs::read(&src).unwrap(), b"rotated-and-saved-in-place-123456");
     }
 }

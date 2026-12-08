@@ -12,7 +12,7 @@ import {
   resolvePeekActionFromEvent,
   sanitizeShortcutsMap,
 } from '../shortcuts';
-import { AppStateMachine } from '../state';
+import { AppStateMachine, AsyncSerialQueue } from '../state';
 import { computeRestoredWindowRect, parseGeometryString } from '../windowGeometry';
 import {
   clampZoomOffsets,
@@ -389,5 +389,35 @@ describe('applyPresetMutation', () => {
       ),
     ).toBe(false);
     expect(revoked).toEqual(['blob:stale']);
+  });
+});
+
+describe('AsyncSerialQueue', () => {
+  it('runs queued settings writes strictly in FIFO order even when a preceding task rejects', async () => {
+    const queue = new AsyncSerialQueue();
+    const events: string[] = [];
+
+    const p1 = queue.enqueue(async () => {
+      events.push('t1:start');
+      await new Promise((r) => setTimeout(r, 20));
+      events.push('t1:end');
+      return 'first';
+    });
+    const p2 = queue
+      .enqueue(async () => {
+        events.push('t2:start');
+        throw new Error('t2 boom');
+      })
+      .catch((err: Error) => `caught:${err.message}`);
+    const p3 = queue.enqueue(async () => {
+      events.push('t3:start');
+      await new Promise((r) => setTimeout(r, 5));
+      events.push('t3:end');
+      return 'third';
+    });
+
+    const results = await Promise.all([p1, p2, p3]);
+    expect(results).toEqual(['first', 'caught:t2 boom', 'third']);
+    expect(events).toEqual(['t1:start', 't1:end', 't2:start', 't3:start', 't3:end']);
   });
 });

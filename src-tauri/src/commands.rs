@@ -4,7 +4,7 @@ use crate::fs_ops::{
     delete_orphaned_copy_with_verified_source, dir_identity_from_path,
     file_identity_from_path_no_follow, find_photo_sidecars, format_photo_badge_tags, is_same_path,
     is_video_extension, list_photo_files, move_bundle_entries_with_mover,
-    move_bundle_entries_without_overwrite, move_without_overwrite_checked,
+    move_bundle_entries_without_overwrite, move_without_overwrite_for_undo,
     open_pinned_dir_for_scan, parse_preset_folder_names, pin_verified_dir, pin_verified_parent,
     resolve_sidecar_owner, sort_photo_files, video_mime_for_filename, BundleMoveEntry,
     DirIdentity, FileIdentity, MovedFileItem, SingleMoveError,
@@ -259,12 +259,22 @@ impl AppBackendState {
 
     pub fn pinned_source_dir_identity(&self, dir: &Path) -> Result<DirIdentity, String> {
         let key = norm_dir_key(dir);
-        let guard = self
+        let mut guard = self
             .active_source_dir
             .lock()
             .map_err(|_| "원본 폴더 상태 잠금 오류".to_string())?;
-        match guard.as_ref() {
+        match guard.as_mut() {
             Some((k, Some(id))) if k == &key => Ok(id.clone()),
+            Some((k, id_slot @ None)) if k == &key => {
+                let live_id = dir_identity_from_path(dir).map_err(|_| {
+                    format!(
+                        "활성 원본 폴더의 식별 정보가 없거나 변경되었습니다. 원본 폴더를 다시 선택하세요.\n{}",
+                        dir.display()
+                    )
+                })?;
+                *id_slot = Some(live_id.clone());
+                Ok(live_id)
+            }
             _ => Err(format!(
                 "활성 원본 폴더의 식별 정보가 없거나 변경되었습니다. 원본 폴더를 다시 선택하세요.\n{}",
                 dir.display()
@@ -274,13 +284,23 @@ impl AppBackendState {
 
     pub fn pinned_dest_dir_identity(&self, dir: &Path) -> Result<DirIdentity, String> {
         let key = norm_dir_key(dir);
-        let guard = self
+        let mut guard = self
             .active_dest_dirs
             .lock()
             .map_err(|_| "분류 폴더 상태 잠금 오류".to_string())?;
-        match guard.get(&key) {
+        match guard.get_mut(&key) {
             Some(Some(id)) => Ok(id.clone()),
-            _ => Err(format!(
+            Some(id_slot @ None) => {
+                let live_id = dir_identity_from_path(dir).map_err(|_| {
+                    format!(
+                        "활성 분류 폴더의 식별 정보가 없거나 변경되었습니다. 해당 분류 폴더 슬롯을 다시 지정하세요.\n{}",
+                        dir.display()
+                    )
+                })?;
+                *id_slot = Some(live_id.clone());
+                Ok(live_id)
+            }
+            None => Err(format!(
                 "활성 분류 폴더의 식별 정보가 없거나 변경되었습니다. 해당 분류 폴더 슬롯을 다시 지정하세요.\n{}",
                 dir.display()
             )),
@@ -306,27 +326,37 @@ impl AppBackendState {
         };
         let parent_key = norm_dir_key(parent);
 
-        if let Ok(guard) = self.active_source_dir.lock() {
-            if let Some((ref k, ref id_opt)) = *guard {
+        if let Ok(mut guard) = self.active_source_dir.lock() {
+            if let Some((ref k, ref mut id_opt)) = *guard {
                 if *k == parent_key {
-                    return id_opt.clone().map(Some).ok_or_else(|| {
+                    if let Some(ref dir_id) = *id_opt {
+                        return Ok(Some(dir_id.clone()));
+                    }
+                    let live_id = dir_identity_from_path(parent).map_err(|_| {
                         format!(
                             "활성 원본 폴더의 식별 정보가 없습니다. 원본 폴더를 다시 선택하세요.\n{}",
                             parent.display()
                         )
-                    });
+                    })?;
+                    *id_opt = Some(live_id.clone());
+                    return Ok(Some(live_id));
                 }
             }
         }
 
-        if let Ok(guard) = self.active_dest_dirs.lock() {
-            if let Some(id_opt) = guard.get(&parent_key) {
-                return id_opt.clone().map(Some).ok_or_else(|| {
+        if let Ok(mut guard) = self.active_dest_dirs.lock() {
+            if let Some(id_opt) = guard.get_mut(&parent_key) {
+                if let Some(ref dir_id) = *id_opt {
+                    return Ok(Some(dir_id.clone()));
+                }
+                let live_id = dir_identity_from_path(parent).map_err(|_| {
                     format!(
                         "활성 분류 폴더의 식별 정보가 없습니다. 해당 분류 폴더 슬롯을 다시 지정하세요.\n{}",
                         parent.display()
                     )
-                });
+                })?;
+                *id_opt = Some(live_id.clone());
+                return Ok(Some(live_id));
             }
         }
 
@@ -397,8 +427,11 @@ impl AppBackendState {
                     *guard = None;
                 } else {
                     let key = norm_dir_key(src);
-                    let unchanged = guard.as_ref().is_some_and(|(existing_k, _)| existing_k == &key);
-                    if !unchanged || refresh_source {
+                    let needs_refresh = refresh_source
+                        || !guard.as_ref().is_some_and(|(existing_k, existing_id)| {
+                            existing_k == &key && existing_id.is_some()
+                        });
+                    if needs_refresh {
                         *guard = Some((key, dir_identity_from_path(src).ok()));
                     }
                 }
@@ -415,8 +448,8 @@ impl AppBackendState {
                     }
                     let key = norm_dir_key(&p);
                     if !refresh_keys.contains(&key) {
-                        if let Some(existing) = guard.get(&key) {
-                            next.insert(key, existing.clone());
+                        if let Some(Some(existing_id)) = guard.get(&key) {
+                            next.insert(key, Some(existing_id.clone()));
                             continue;
                         }
                     }
@@ -904,6 +937,7 @@ pub async fn move_photo(
         is_primary: true,
         expected_source_dir_identity: Some(pinned_src_id.clone()),
         expected_dest_dir_identity: Some(pinned_dst_id.clone()),
+        match_object_id_only: false,
     }];
     let mut sidecar_pairs = Vec::with_capacity(sidecar_names.len());
     for sc in &sidecar_names {
@@ -916,6 +950,7 @@ pub async fn move_photo(
             is_primary: false,
             expected_source_dir_identity: Some(pinned_src_id.clone()),
             expected_dest_dir_identity: Some(pinned_dst_id.clone()),
+            match_object_id_only: false,
         });
         sidecar_pairs.push((clean_path_string(&sc_src), clean_path_string(&sc_dst)));
     }
@@ -1050,7 +1085,7 @@ fn entry_to_moved_item(entry: &BundleMoveEntry) -> MovedFileItem {
 fn execute_undo_items_blocking(
     items_to_restore: &[MovedFileItem],
 ) -> Result<(), (String, Vec<MovedFileItem>)> {
-    execute_undo_items_blocking_with_mover(items_to_restore, move_without_overwrite_checked)
+    execute_undo_items_blocking_with_mover(items_to_restore, move_without_overwrite_for_undo)
 }
 
 fn execute_undo_items_blocking_with_mover<F>(
@@ -1114,6 +1149,7 @@ where
                 is_primary: item.is_primary,
                 expected_source_dir_identity: item.dest_dir_identity.clone(),
                 expected_dest_dir_identity: item.source_dir_identity.clone(),
+                match_object_id_only: true,
             };
             restored_dir_ids.insert(
                 clean_path_string(&entry.source_path),
@@ -1478,6 +1514,7 @@ pub fn check_same_path(path_a: String, path_b: String) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs_ops::move_without_overwrite_checked;
     use std::fs;
     use tempfile::tempdir;
 
@@ -1996,5 +2033,86 @@ mod tests {
         )
         .unwrap_err();
         assert!(follow_err.contains("다른 폴더로 교체"));
+
+        // v2.2.2 F1: Offline (initially None) source & dest slots recover lazily once connected,
+        // while already-resolved DirIdentity stays pinned and still rejects folder swaps!
+        let offline_src = tmp.path().join("later_src");
+        let offline_dst = tmp.path().join("later_dst");
+        state.set_active_workspace_dirs(Some(&offline_src), Some(vec![offline_dst.clone()]));
+        assert!(state.pinned_source_dir_identity(&offline_src).is_err());
+        assert!(state.pinned_dest_dir_identity(&offline_dst).is_err());
+
+        fs::create_dir_all(&offline_src).unwrap();
+        fs::create_dir_all(&offline_dst).unwrap();
+        let src_lazy_id = state.pinned_source_dir_identity(&offline_src).unwrap();
+        let dst_lazy_id = state.pinned_dest_dir_identity(&offline_dst).unwrap();
+        let via_parent = state
+            .expected_parent_dir_identity_for_path(&offline_dst.join("a.jpg"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(via_parent, dst_lazy_id);
+        assert_eq!(src_lazy_id, dir_identity_from_path(&offline_src).unwrap());
+
+        // Offline slots registered as None are also refreshed by sync_active_workspace_dirs even without refresh flags.
+        let offline_dst2 = tmp.path().join("later_dst2");
+        state.sync_active_workspace_dirs(
+            Some(&offline_src),
+            Some(vec![offline_dst2.clone()]),
+            false,
+            &[],
+        );
+        assert!(state
+            .expected_parent_dir_identity_for_path(&offline_dst2.join("b.jpg"))
+            .is_err());
+        fs::create_dir_all(&offline_dst2).unwrap();
+        state.sync_active_workspace_dirs(
+            Some(&offline_src),
+            Some(vec![offline_dst2.clone()]),
+            false,
+            &[],
+        );
+        assert!(state
+            .expected_parent_dir_identity_for_path(&offline_dst2.join("b.jpg"))
+            .unwrap()
+            .is_some());
+
+        // v2.2.2 F5: execute_undo_items_blocking restores moved photo even after in-place modification (size/mtime changed).
+        let undo_src_dir = tmp.path().join("undo_f5_src");
+        let undo_dst_dir = tmp.path().join("undo_f5_dst");
+        fs::create_dir_all(&undo_src_dir).unwrap();
+        fs::create_dir_all(&undo_dst_dir).unwrap();
+        let f5_src = undo_src_dir.join("rotate_after_move.jpg");
+        let f5_dst = undo_dst_dir.join("rotate_after_move.jpg");
+        fs::write(&f5_src, b"before-edit").unwrap();
+        let f5_src_did = dir_identity_from_path(&undo_src_dir).unwrap();
+        let f5_dst_did = dir_identity_from_path(&undo_dst_dir).unwrap();
+        let f5_moved_id = crate::fs_ops::move_without_overwrite_checked(
+            &f5_src,
+            &f5_dst,
+            None,
+            true,
+            Some(&f5_src_did),
+            Some(&f5_dst_did),
+        )
+        .unwrap();
+        fs::write(&f5_dst, b"after-in-place-exif-rotation-longer").unwrap();
+        let undo_item = MovedFileItem {
+            source_path: clean_path_string(&f5_src),
+            dest_path: clean_path_string(&f5_dst),
+            identity: f5_moved_id,
+            is_primary: true,
+            orphaned_copy: false,
+            preserved_source_identity: None,
+            source_dir_identity: Some(f5_src_did),
+            dest_dir_identity: Some(f5_dst_did),
+            manual_recovery_only: false,
+        };
+        execute_undo_items_blocking(&[undo_item]).unwrap();
+        assert!(f5_src.exists());
+        assert!(!f5_dst.exists());
+        assert_eq!(
+            fs::read(&f5_src).unwrap(),
+            b"after-in-place-exif-rotation-longer"
+        );
     }
 }
