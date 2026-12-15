@@ -121,7 +121,7 @@ class PhotoSorterController {
   private settingsHydrated = false;
   private settingsSaveBlocked = false;
   private readonly settingsSaveQueue = new AsyncSerialQueue();
-  private pendingCloseAfterBusy = false;
+  private closeRequested = false;
   private isClosingWindow = false;
   private lastDisplaySkippedCount = 0;
   private cancelPendingVideoWait: (() => void) | null = null;
@@ -161,7 +161,8 @@ class PhotoSorterController {
       getFolderPresets: () => [...this.folderPresets],
       getShortcuts: () => ({ ...this.shortcuts }),
       hasPreviousWorkspace: () => this.previousWorkspace !== null,
-      onBeforeOpenModal: () => {
+      onBeforeOpenModal: (kind) => {
+        if (kind === 'warning_confirm') this.closeRequested = false;
         this.cancelPendingAndActivePeekForModal();
       },
       onAssignDestSlot: async (slot, folder) => {
@@ -321,6 +322,7 @@ class PhotoSorterController {
     this.bindEvents();
     this.stateMachine.startBusy('transition');
     this.renderChrome();
+    let initialized = false;
     try {
       const init = await api.initApp();
       this.hydrateFromSettings(init.settings);
@@ -386,10 +388,9 @@ class PhotoSorterController {
       await this.applySavedWindowGeometry(init.settings.window_geometry, init.settings.window_state);
       this.renderChrome();
       await this.displayCurrentPhoto();
+      initialized = true;
     } finally {
-      this.stateMachine.endBusy();
-      this.renderChrome();
-      this.flushPendingWindowClose();
+      this.finishBusy(initialized);
     }
   }
 
@@ -429,9 +430,12 @@ class PhotoSorterController {
       onSaved?: (saved: AppSettings) => void;
     },
   ): Promise<boolean> {
-    return this.settingsSaveQueue.enqueue(() =>
-      this.persistSettingsInner(userInitiated, patchFn, options),
-    );
+    if (this.isClosingWindow) return Promise.resolve(false);
+    return this.settingsSaveQueue.enqueue(async () => {
+      const saved = await this.persistSettingsInner(userInitiated, patchFn, options);
+      if (!saved) this.closeRequested = false;
+      return saved;
+    });
   }
 
   private async persistSettingsInner(
@@ -708,27 +712,15 @@ class PhotoSorterController {
         }
       });
       void win.onCloseRequested(async (event) => {
-        if (this.isClosingWindow) {
-          return;
-        }
+        // Tauri destroys the window for any unprevented request, including a second one.
+        event.preventDefault();
+        if (this.isClosingWindow || this.stateMachine.activeModal === 'warning_confirm') return;
+        this.closeRequested = true;
         if (this.stateMachine.isBusy) {
-          event.preventDefault();
-          this.pendingCloseAfterBusy = true;
           this.setFeedback('진행 중인 파일 작업이 끝난 뒤 창을 닫습니다...', 'info');
           return;
         }
-        this.isClosingWindow = true;
-        event.preventDefault();
-        try {
-          this.releaseVideoElement();
-          if (this.settingsHydrated && !this.settingsSaveBlocked) {
-            await this.captureWindowGeometry();
-            await this.persistSettings(false);
-          }
-          this.urlCache.clear();
-        } finally {
-          await win.destroy();
-        }
+        await this.closeWindow();
       });
     } catch {
       // Safe no-op in non-Tauri Vitest runs
@@ -1101,13 +1093,10 @@ class PhotoSorterController {
         this.setFeedback('원본 폴더를 읽지 못했습니다', 'err');
       }
     } finally {
-      this.stateMachine.endBusy();
-      this.renderChrome();
+      this.finishBusy(succeeded);
     }
 
-    if (this.flushPendingWindowClose()) {
-      return;
-    }
+    if (this.isClosingWindow) return;
     if (scanErrorMsg !== null) {
       await this.modals.openNotice('폴더 읽기 오류', scanErrorMsg);
       return;
@@ -1162,16 +1151,49 @@ class PhotoSorterController {
     });
   }
 
-  private flushPendingWindowClose(): boolean {
-    if (!this.pendingCloseAfterBusy || this.stateMachine.isBusy || this.isClosingWindow) {
-      return false;
+  private finishBusy(succeeded: boolean): void {
+    this.stateMachine.endBusy();
+    if (!succeeded || this.modals.isOpen()) this.closeRequested = false;
+    if (this.closeRequested) {
+      void this.closeWindow();
+    } else {
+      this.renderChrome();
     }
-    this.pendingCloseAfterBusy = false;
+  }
+
+  private async closeWindow(): Promise<void> {
+    this.isClosingWindow = true;
+    this.cancelPendingAndActivePeekForModal();
+    this.stateMachine.startBusy('transition');
+    this.renderChrome();
+    let destroyed = false;
     try {
-      void getCurrentWindow().close();
-      return true;
-    } catch {
-      return false;
+      // A previous save may fail and cancel this request before the closing save starts.
+      const saved = await this.settingsSaveQueue.enqueue(async () => {
+        if (!this.closeRequested || !this.settingsHydrated || this.settingsSaveBlocked) return true;
+        await this.captureWindowGeometry();
+        return this.persistSettingsInner();
+      });
+      if (!this.closeRequested) return;
+      if (!saved) {
+        const exit = await this.modals.openWarningConfirmAsync(
+          '설정 저장 실패',
+          '설정을 저장하지 못했습니다. 저장하지 않고 창을 닫을까요?',
+          '저장하지 않고 종료',
+        );
+        if (!exit) return;
+      }
+      await getCurrentWindow().destroy();
+      destroyed = true;
+      this.releaseVideoElement();
+      this.urlCache.clear();
+    } catch (err) {
+      this.setFeedback(`창을 닫지 못했습니다: ${String(err)}`, 'err');
+    } finally {
+      if (!destroyed) {
+        this.isClosingWindow = false;
+        this.finishBusy(false);
+      }
     }
   }
 
@@ -1626,7 +1648,7 @@ class PhotoSorterController {
           this.stateMachine.setSorting(false);
           this.showEmptyStage(!this.sourceFolder);
           this.renderChrome();
-          if (!this.pendingCloseAfterBusy && !this.isClosingWindow) {
+          if (!this.closeRequested && !this.isClosingWindow) {
             await this.modals.openNotice('오류', '유효한 이미지 또는 동영상 파일을 찾을 수 없습니다.');
           }
           return skippedCount;
@@ -1756,6 +1778,7 @@ class PhotoSorterController {
       this.stateMachine.startBusy('transition');
       this.renderChrome();
       let sortErrorMsg: string | null = null;
+      let succeeded = false;
       try {
         const scan = await api.scanFolder(this.sourceFolder, nextSort, preserve, false, true);
         if (scanSeq !== this.scanToken) return;
@@ -1775,6 +1798,7 @@ class PhotoSorterController {
           `${this.photoList.length}장의 사진을 불러왔습니다${this.formatSkipSuffix(skipped)}`,
           'info',
         );
+        succeeded = true;
       } catch (err) {
         if (scanSeq === this.scanToken) {
           this.selectedSortOption = prevSort;
@@ -1783,11 +1807,7 @@ class PhotoSorterController {
           this.setFeedback('정렬 중 폴더를 읽지 못했습니다', 'err');
         }
       } finally {
-        this.stateMachine.endBusy();
-        this.renderChrome();
-      }
-      if (this.flushPendingWindowClose()) {
-        return;
+        this.finishBusy(succeeded);
       }
       if (sortErrorMsg !== null) {
         await this.modals.openNotice('폴더 읽기 오류', sortErrorMsg);
@@ -2016,16 +2036,12 @@ class PhotoSorterController {
       }
       this.setFeedback(`이동 실패: ${filename}${this.formatSkipSuffix(skipped)}`, 'err');
     } finally {
-      this.stateMachine.endBusy();
-      this.renderChrome();
+      this.finishBusy(moveError === null);
     }
 
-    if (this.flushPendingWindowClose()) {
-      return;
-    }
     if (moveError !== null) {
       await this.modals.openNotice('이동 오류', moveError);
-    } else if (finished) {
+    } else if (finished && !this.isClosingWindow) {
       await this.modals.openNotice('완료', '모든 사진이 분류되었습니다.');
     }
   }
@@ -2099,13 +2115,9 @@ class PhotoSorterController {
         'err',
       );
     } finally {
-      this.stateMachine.endBusy();
-      this.renderChrome();
+      this.finishBusy(undoError === null);
     }
 
-    if (this.flushPendingWindowClose()) {
-      return;
-    }
     if (undoError !== null) {
       const isManualRecovery =
         Boolean(this.lastMovedRecord?.has_manual_recovery) ||
@@ -2117,13 +2129,18 @@ class PhotoSorterController {
           '수동 복구 완료(기록 해제)',
         );
         if (acked) {
+          this.stateMachine.startBusy('undo');
+          this.renderChrome();
+          let released = false;
           try {
             this.moveHistoryCount = await api.acknowledgeManualRecovery();
             this.lastMovedRecord = await api.getLastMoved().catch(() => null);
-            this.renderChrome();
             this.setFeedback('수동 복구 항목 기록을 해제했습니다', 'ok');
+            released = true;
           } catch (ackErr) {
             await this.modals.openNotice('수동 복구 해제 오류', String(ackErr));
+          } finally {
+            this.finishBusy(released);
           }
         }
       } else {
@@ -2150,13 +2167,9 @@ class PhotoSorterController {
     try {
       refreshed = await this.reloadPhotos(false, preserve);
     } finally {
-      this.stateMachine.endBusy();
-      this.renderChrome();
+      this.finishBusy(refreshed !== null);
     }
-    if (this.flushPendingWindowClose()) {
-      return;
-    }
-    if (refreshed !== null) {
+    if (refreshed !== null && !this.isClosingWindow) {
       this.setFeedback(
         `폴더를 새로고침했습니다 (${this.photoList.length}장)${this.formatSkipSuffix(this.lastDisplaySkippedCount)}`,
         'info',
@@ -2346,10 +2359,14 @@ class PhotoSorterController {
   }
 
   private async applyPresetFolders(preset: FolderPreset): Promise<void> {
+    if (this.stateMachine.isBusy) return;
     if (!this.sourceFolder) {
       await this.modals.openNotice('원본 폴더 없음', '프리셋을 적용할 원본 폴더를 먼저 선택하세요.');
       return;
     }
+    this.stateMachine.startBusy('transition');
+    this.renderChrome();
+    let applied = false;
     try {
       const res = await api.applyPreset(this.sourceFolder, preset.folders);
       const prevDests = { ...this.destinationFolders };
@@ -2364,9 +2381,9 @@ class PhotoSorterController {
       );
       if (!saved) {
         this.destinationFolders = prevDests;
-        this.renderChrome();
         return;
       }
+      applied = true;
       this.setFeedback(
         `프리셋 적용: ${preset.name} (신규 생성 ${res.created_count}개, 기존 연결 ${res.reused_count}개)`,
         'ok',
@@ -2374,6 +2391,8 @@ class PhotoSorterController {
     } catch (err) {
       this.setFeedback('프리셋 적용 실패', 'err');
       await this.modals.openNotice('프리셋 오류', String(err));
+    } finally {
+      this.finishBusy(applied);
     }
   }
 

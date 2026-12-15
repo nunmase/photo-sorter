@@ -93,7 +93,7 @@ export interface ModalContext {
   getFolderPresets: () => FolderPreset[];
   getShortcuts: () => Record<ShortcutAction, string | null>;
   hasPreviousWorkspace: () => boolean;
-  onBeforeOpenModal?: () => void;
+  onBeforeOpenModal?: (kind: ModalKind) => void;
   onAssignDestSlot: (slot: number, folder: string) => Promise<void>;
   onClearDestSlot: (slot: number) => Promise<void>;
   onClearAllDestSlots: () => Promise<void>;
@@ -153,7 +153,7 @@ export class ModalController {
     onEscape: () => void,
     onKeyDown?: (e: KeyboardEvent) => boolean,
   ): void {
-    this.ctx.onBeforeOpenModal?.();
+    this.ctx.onBeforeOpenModal?.(kind);
     const prevTop = this.frames[this.frames.length - 1];
     if (prevTop && prevTop.kind !== kind) {
       const active = document.activeElement;
@@ -719,7 +719,12 @@ export class ModalController {
       return;
     }
 
-    const counts = await api.countPhotos(dests).catch(() => ({} as Record<string, number>));
+    let counts: Record<string, number> | null = null;
+    const labels = new Map<number, HTMLElement>();
+    const updateLabel = (label: HTMLElement, slot: number) => {
+      const count = counts ? counts[slot] ?? '?' : '…';
+      label.textContent = `${baseName(dests[slot])} (${count}장)`;
+    };
     let selectedIdx = 0;
 
     const draw = () => {
@@ -731,7 +736,6 @@ export class ModalController {
 
       mappedSlots.forEach((slotNum, idx) => {
         const folderPath = dests[String(slotNum)];
-        const count = counts[String(slotNum)] ?? 0;
         const row = document.createElement('div');
         row.className = `modal-row${idx === selectedIdx ? ' selected' : ''}`;
         row.style.cursor = 'pointer';
@@ -744,7 +748,8 @@ export class ModalController {
 
         const label = document.createElement('span');
         label.className = 'modal-path mapped';
-        label.textContent = `${baseName(folderPath)} (${count}장)`;
+        labels.set(slotNum, label);
+        updateLabel(label, slotNum);
         label.title = folderPath;
 
         const goBtn = makeBtn('열기', 'btn-secondary', () => {
@@ -804,7 +809,10 @@ export class ModalController {
         },
       );
     };
+    // Claim keyboard input before IPC. A late count must never reopen a dismissed picker.
     draw();
+    counts = await api.countPhotos(dests).catch(() => ({}));
+    labels.forEach(updateLabel);
   }
 
   openResortConfirm(slotNum: number, rerenderPicker?: () => void): void {
